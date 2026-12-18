@@ -389,6 +389,67 @@ def _validate_raw_state_structure(state: Any) -> None:
                 validate_version(pair["version"], eco, f"{sub}.version")
 
 
+
+def _max_body_day(value: Any, maximum: int) -> int:
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if type(current) is dict:
+            for key, item in current.items():
+                if type(key) is str and (
+                    key == "day" or key.endswith("_day")
+                ):
+                    if type(item) is int and item > maximum:
+                        maximum = item
+                if type(item) in (dict, list):
+                    stack.append(item)
+        elif type(current) is list:
+            for item in current:
+                if type(item) in (dict, list):
+                    stack.append(item)
+    return maximum
+
+
+def _max_recorded_day(raw: dict) -> int:
+    maximum = raw["highest_day"]
+    for key in ("releases", "yanks", "scans", "changes", "token_changes"):
+        for item in raw[key]:
+            if item["day"] > maximum:
+                maximum = item["day"]
+    for item in raw["freezes"]:
+        if item["day"] > maximum:
+            maximum = item["day"]
+    for advisory in raw["advisories"].values():
+        if advisory["published_day"] > maximum:
+            maximum = advisory["published_day"]
+        if (
+            advisory["exploited_day"] is not None
+            and advisory["exploited_day"] > maximum
+        ):
+            maximum = advisory["exploited_day"]
+    exposures = raw["exposures"]
+    if type(exposures) is dict:
+        for exposure in exposures.values():
+            if exposure["opened_day"] > maximum:
+                maximum = exposure["opened_day"]
+    for plan in raw["plans"].values():
+        if plan["day"] > maximum:
+            maximum = plan["day"]
+    for deployment in raw["deployments"].values():
+        if (
+            deployment["last_scan_day"] is not None
+            and deployment["last_scan_day"] > maximum
+        ):
+            maximum = deployment["last_scan_day"]
+    for scope in raw["idempotency"].values():
+        for record in scope.values():
+            if record["request_highest_day"] > maximum:
+                maximum = record["request_highest_day"]
+            maximum = _max_body_day(record["request_body"], maximum)
+            maximum = _max_body_day(record["response_body"], maximum)
+    return maximum
+
+
 def convert_stage2_document(doc: Any) -> dict:
     """Validate a stage-2 export document and return converted stage-3 state."""
     require_object(doc, ("format", "version", "schema", "checksum", "state"))
@@ -501,10 +562,11 @@ def convert_stage2_document(doc: Any) -> dict:
         },
         "idempotency": idempotency,
     }
-    if raw["highest_day"] > 0 or any(
+    recorded_floor = _max_recorded_day(raw)
+    if recorded_floor > 0 or any(
         len(scope) > 0 for scope in raw["idempotency"].values()
     ):
-        converted["as_of_floor"] = raw["highest_day"]
+        converted["as_of_floor"] = recorded_floor
     if "legacy_stage1_keys" in raw:
         converted["legacy_stage1_keys"] = _clone(raw["legacy_stage1_keys"])
     return converted

@@ -1154,6 +1154,7 @@ def _validate_plan_policies(
     changes: list[dict],
     yanks: list[dict],
     freezes: list[dict],
+    final_exposures: dict[str, dict] | None = None,
 ) -> None:
     max_event_seq = len(scans) + len(advisories)
     release_index_by_key: dict[tuple, int] = {}
@@ -1204,6 +1205,12 @@ def _validate_plan_policies(
     first_change_by_dep: dict[str, dict] = {}
     for change in changes:
         first_change_by_dep.setdefault(change["deployment_id"], change)
+    release_requires_prefix = [0]
+    requires_running = 0
+    for release in releases:
+        if release.get("requires"):
+            requires_running += 1
+        release_requires_prefix.append(requires_running)
     exposure_sim_cache: dict[int, dict] = {}
     selector_cache: dict[tuple, tuple] = {}
 
@@ -1331,17 +1338,20 @@ def _validate_plan_policies(
         )
         prepared = selector_cache.get(cache_key)
         if prepared is None:
-            exposures_at_plan = exposure_sim_cache.get(event_seq)
-            if exposures_at_plan is None:
-                exposures_at_plan = _simulate_open_exposures(
-                    deployments,
-                    advisories,
-                    scans,
-                    releases,
-                    max_event_seq=event_seq,
-                    compute_via=False,
-                )
-                exposure_sim_cache[event_seq] = exposures_at_plan
+            if event_seq == max_event_seq and final_exposures is not None:
+                exposures_at_plan = final_exposures
+            else:
+                exposures_at_plan = exposure_sim_cache.get(event_seq)
+                if exposures_at_plan is None:
+                    exposures_at_plan = _simulate_open_exposures(
+                        deployments,
+                        advisories,
+                        scans,
+                        releases,
+                        max_event_seq=event_seq,
+                        compute_via=False,
+                    )
+                    exposure_sim_cache[event_seq] = exposures_at_plan
             packages_by_dep: dict[str, list[dict]] = {
                 deployment_id: [] for deployment_id in deployments
             }
@@ -1394,9 +1404,7 @@ def _validate_plan_policies(
             releases_available,
             yanks_available,
         ) = prepared
-        if any(
-            release.get("requires") for release in releases_available
-        ) and not plan_rule3_valid(
+        if release_requires_prefix[release_count] and not plan_rule3_valid(
             day,
             plan["slots"],
             plan["upgrades"],
@@ -1995,12 +2003,13 @@ def _validate_legacy_idempotency_record(
                 or rel["day"] != parsed["day"]
             ):
                 raise validation_error(f"{field} release response does not match request")
-            if not any(
-                r["ecosystem"] == "plain"
-                and r["package"] == parsed["package"]
-                and r["version"] == parsed["version"]
-                and r["day"] == parsed["day"]
-                for r in releases
+            matching_release = _find_release(
+                release_catalog, "plain", parsed["package"], parsed["version"]
+            )
+            if (
+                matching_release is None
+                or matching_release["version"] != parsed["version"]
+                or matching_release["day"] != parsed["day"]
             ):
                 raise validation_error(
                     f"{field} release success record has no matching release"
@@ -2852,13 +2861,17 @@ def _validate_idempotency_record(
                 or rel["requires"] != parsed["requires"]
             ):
                 raise validation_error(f"{field} release response does not match request")
-            if not any(
-                r["ecosystem"] == parsed["ecosystem"]
-                and r["package"] == parsed["package"]
-                and r["version"] == parsed["version"]
-                and r["day"] == parsed["day"]
-                and r["requires"] == parsed["requires"]
-                for r in releases
+            matching_release = _find_release(
+                release_catalog,
+                parsed["ecosystem"],
+                parsed["package"],
+                parsed["version"],
+            )
+            if (
+                matching_release is None
+                or matching_release["version"] != parsed["version"]
+                or matching_release["day"] != parsed["day"]
+                or matching_release["requires"] != parsed["requires"]
             ):
                 raise validation_error(f"{field} release success record has no matching release")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
@@ -3693,9 +3706,7 @@ def validate_state(state: Any) -> dict:
 
     highest_day = validate_day(state["highest_day"], "state.highest_day")
     if "as_of_floor" in state:
-        floor = validate_day(state["as_of_floor"], "state.as_of_floor")
-        if floor > highest_day:
-            raise validation_error("state.as_of_floor exceeds highest_day")
+        validate_day(state["as_of_floor"], "state.as_of_floor")
 
     token_fields = ("feed_token", "scanner_token", "ops_token")
     role_tokens = {}
@@ -3897,16 +3908,28 @@ def validate_state(state: Any) -> dict:
             raise validation_error(
                 "state.as_of_floor requires legacy stage-2 import records"
             )
-        legacy_max_day = None
+        legacy_max_day = 0
         for record in legacy_stage2_records:
-            if not _record_is_success(record["path"], record["status"]):
-                continue
-            body = record["request_body"]
-            if type(body) is dict and is_int(body.get("day")) and body["day"] >= 0:
-                if legacy_max_day is None or body["day"] > legacy_max_day:
-                    legacy_max_day = body["day"]
-        expected_floor = legacy_max_day if legacy_max_day is not None else 0
-        if floor != expected_floor:
+            stack = [record]
+            while stack:
+                current = stack.pop()
+                if type(current) is dict:
+                    for record_key, item in current.items():
+                        if type(record_key) is str and (
+                            record_key == "day" or record_key.endswith("_day")
+                        ):
+                            if (
+                                type(item) is int
+                                and item > legacy_max_day
+                            ):
+                                legacy_max_day = item
+                        if type(item) in (dict, list):
+                            stack.append(item)
+                elif type(current) is list:
+                    for item in current:
+                        if type(item) in (dict, list):
+                            stack.append(item)
+        if floor != legacy_max_day:
             raise validation_error(
                 "state.as_of_floor does not match the stage-2 import history"
             )
@@ -3938,6 +3961,7 @@ def validate_state(state: Any) -> dict:
         changes,
         yanks,
         freezes,
+        exposures,
     )
 
     state["releases"] = releases

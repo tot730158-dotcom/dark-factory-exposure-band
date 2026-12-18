@@ -146,6 +146,8 @@ class DeploymentRequirementGraph:
         running, edges, top_level = self._graph(ecosystem)
         if package not in running:
             return []
+        if not edges:
+            return [package]
         reverse: dict[str, set[str]] = {}
         for source, targets in edges.items():
             for target in targets:

@@ -1720,6 +1720,95 @@ with open(sys.argv[2], 'wb') as handle:
         self.assertEqual(status, 200, payload)
         self.assertEqual(json.loads(payload)["open_exposures"], 54000)
 
+    def test_stage2_floor_covers_all_day_bearing_fields(self):
+        data_dir = os.path.join(self.tmp.name, "stage2-floor-data")
+        proc, port = _start_stage_server(STAGE2, data_dir)
+        try:
+            status, payload = api_call(
+                port, "POST", "/_test/reset", body=reset_body()
+            )
+            self.assertEqual(status, 204, payload)
+
+            def call(path, token, key, body, expect):
+                status, out = api_call(
+                    port, "POST", path, token=token, key=key, body=body
+                )
+                self.assertEqual(status, expect, (path, out))
+                return out
+
+            call(
+                "/releases",
+                "feed-token",
+                "r1",
+                {"package": "p", "version": "1.0.0", "day": 0},
+                201,
+            )
+            call(
+                "/releases",
+                "feed-token",
+                "r2",
+                {"package": "p", "version": "2.0.0", "day": 0},
+                201,
+            )
+            call(
+                "/advisories",
+                "feed-token",
+                "a1",
+                {
+                    "advisory_id": "A1",
+                    "package": "p",
+                    "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                    "severity": 70,
+                    "likelihood": 10,
+                    "day": 0,
+                },
+                201,
+            )
+            call(
+                "/deployments/d1/scans",
+                "scanner-token",
+                "s1",
+                {"day": 3, "packages": [{"package": "p", "version": "1.0.0"}]},
+                200,
+            )
+            call(
+                "/releases",
+                "feed-token",
+                "r-future-refusal",
+                {"package": "p", "version": "1.0.0", "day": 10},
+                409,
+            )
+            status, export = api_call(port, "GET", "/_test/export")
+            self.assertEqual(status, 200)
+            doc = json.loads(export)
+            self.assertEqual(doc["state"]["highest_day"], 3)
+        finally:
+            _stop_process(proc)
+
+        target = self.start_server()
+        status, payload = api_call(target.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(status, 204, payload)
+        exported = json.loads(self.export_raw(target))
+        self.assertEqual(exported["state"]["as_of_floor"], 10)
+        self.assertEqual(self.get("/summary?as_of=0", server=target)[0], 422)
+        self.assertEqual(self.get("/summary?as_of=3", server=target)[0], 422)
+        status, payload = self.get("/summary", server=target)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload)["day"], 3)
+        status, payload = api_call(
+            target.port,
+            "POST",
+            "/deployments/d1/scans",
+            token="scanner-token",
+            key="day-ten",
+            body={"day": 10, "packages": [{"package": "p", "version": "2.0.0"}]},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.get("/summary?as_of=9", server=target)[0], 422)
+        status, payload = self.get("/summary?as_of=10", server=target)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload)["day"], 10)
+
     def test_stage2_export_from_stage1_takeover_imports(self):
         data_dir = os.path.join(self.tmp.name, "stage1-data")
         proc, port = _start_stage_server(STAGE1, data_dir)
