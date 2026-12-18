@@ -13,6 +13,7 @@ from typing import Any
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
 from .requirements import DeploymentRequirementGraph
+from .stage2 import STAGE2_FORMAT, convert_stage2_document
 from .stage3_plans import Stage3PlanSelector, plan_rule3_valid
 from .stage1 import (
     STAGE1_FORMAT,
@@ -138,8 +139,8 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "request_yank_count",
     "request_freeze_count",
 )
-_IDEMPOTENCY_OPTIONAL_KEYS = ("legacy_stage1",)
-_STATE_OPTIONAL_KEYS = ("legacy_stage1_keys",)
+_IDEMPOTENCY_OPTIONAL_KEYS = ("legacy_stage1", "legacy_stage2")
+_STATE_OPTIONAL_KEYS = ("legacy_stage1_keys", "as_of_floor")
 
 
 def _build_release_catalog(releases: list[dict]) -> dict[tuple[str, str], dict]:
@@ -1322,7 +1323,6 @@ def _validate_plan_policies(
                 )
             continue
         cache_key = (
-            day,
             event_seq,
             release_count,
             change_count,
@@ -1588,21 +1588,34 @@ def _validate_advisory_response(response_body: Any, field: str) -> dict:
     }
 
 
-def _validate_release_response(response_body: Any, field: str) -> dict:
+def _validate_release_response(
+    response_body: Any, field: str, allow_missing_requires: bool = False
+) -> dict:
     require_object(response_body, ("release",), field=field)
     rel = response_body["release"]
-    require_object(
-        rel,
-        ("ecosystem", "package", "version", "day", "requires"),
-        field=f"{field}.release",
-    )
+    if allow_missing_requires:
+        require_object(
+            rel,
+            ("ecosystem", "package", "version", "day"),
+            ("requires",),
+            field=f"{field}.release",
+        )
+    else:
+        require_object(
+            rel,
+            ("ecosystem", "package", "version", "day", "requires"),
+            field=f"{field}.release",
+        )
     ecosystem = validate_ecosystem(rel["ecosystem"], f"{field}.release.ecosystem")
     package = validate_package(rel["package"], f"{field}.release.package")
     version = validate_version(rel["version"], ecosystem, f"{field}.release.version")
     day = validate_day(rel["day"], f"{field}.release.day")
-    requires = validate_requires(
-        rel["requires"], ecosystem, package, f"{field}.release.requires"
-    )
+    if allow_missing_requires and "requires" not in rel:
+        requires = []
+    else:
+        requires = validate_requires(
+            rel["requires"], ecosystem, package, f"{field}.release.requires"
+        )
     return {
         "ecosystem": ecosystem,
         "package": package,
@@ -2496,6 +2509,9 @@ def _validate_idempotency_record(
     ):
         raise validation_error(f"{field} plan context fields must be zero for this path")
 
+    if "legacy_stage2" in record and record["legacy_stage2"] is not True:
+        raise validation_error(f"{field}.legacy_stage2 must be true when present")
+
     if "legacy_stage1" in record:
         if record["legacy_stage1"] is not True:
             raise validation_error(f"{field}.legacy_stage1 must be true when present")
@@ -2824,7 +2840,9 @@ def _validate_idempotency_record(
             raise validation_error(f"{field}.status is invalid for /releases")
         if status == 201:
             rel = _validate_release_response(
-                response_body, f"{field}.response_body"
+                response_body,
+                f"{field}.response_body",
+                allow_missing_requires=record.get("legacy_stage2") is True,
             )
             if (
                 rel["ecosystem"] != parsed["ecosystem"]
@@ -3674,6 +3692,10 @@ def validate_state(state: Any) -> dict:
         raise validation_error(f"state has invalid fields (missing={missing}, extra={extra})")
 
     highest_day = validate_day(state["highest_day"], "state.highest_day")
+    if "as_of_floor" in state:
+        floor = validate_day(state["as_of_floor"], "state.as_of_floor")
+        if floor > highest_day:
+            raise validation_error("state.as_of_floor exceeds highest_day")
 
     token_fields = ("feed_token", "scanner_token", "ops_token")
     role_tokens = {}
@@ -3740,6 +3762,8 @@ def validate_state(state: Any) -> dict:
             raise validation_error("uninitialized state must have empty idempotency")
         if state["exposures"] not in ([], {}):
             raise validation_error("uninitialized state must have no exposures")
+        if "as_of_floor" in state:
+            raise validation_error("uninitialized state must not set as_of_floor")
         state["exposures"] = {}
         return state
 
@@ -3861,6 +3885,36 @@ def validate_state(state: Any) -> dict:
             "legacy idempotency records require state.legacy_stage1_keys"
         )
 
+    legacy_stage2_records = [
+        record
+        for scope in idempotency.values()
+        for record in scope.values()
+        if record.get("legacy_stage2") is True
+    ]
+    if "as_of_floor" in state:
+        floor = state["as_of_floor"]
+        if floor <= 0 and not legacy_stage2_records:
+            raise validation_error(
+                "state.as_of_floor requires legacy stage-2 import records"
+            )
+        legacy_max_day = None
+        for record in legacy_stage2_records:
+            if not _record_is_success(record["path"], record["status"]):
+                continue
+            body = record["request_body"]
+            if type(body) is dict and is_int(body.get("day")) and body["day"] >= 0:
+                if legacy_max_day is None or body["day"] > legacy_max_day:
+                    legacy_max_day = body["day"]
+        expected_floor = legacy_max_day if legacy_max_day is not None else 0
+        if floor != expected_floor:
+            raise validation_error(
+                "state.as_of_floor does not match the stage-2 import history"
+            )
+    elif legacy_stage2_records:
+        raise validation_error(
+            "legacy stage-2 records require state.as_of_floor"
+        )
+
     plan_contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]] = {}
     for scope in idempotency.values():
         for record in scope.values():
@@ -3903,6 +3957,8 @@ def validate_state(state: Any) -> dict:
 def validate_export_document(doc: Any) -> dict:
     if type(doc) is dict and doc.get("format") == STAGE1_FORMAT:
         return validate_state(convert_stage1_document(doc))
+    if type(doc) is dict and doc.get("format") == STAGE2_FORMAT:
+        return validate_state(convert_stage2_document(doc))
     require_object(doc, ("format", "version", "schema", "checksum", "state"))
     if type(doc["format"]) is not str or doc["format"] != FORMAT:
         raise validation_error("unsupported export format")

@@ -1293,3 +1293,515 @@ class AsOfMaxVolumeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+STAGE2 = os.path.join(os.path.dirname(STAGE), "stage-2")
+STAGE1 = os.path.join(os.path.dirname(STAGE), "stage-1")
+
+
+def _start_stage_server(stage_dir, data_dir):
+    port = free_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    env["DATA_DIR"] = data_dir
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "server.py"],
+        cwd=stage_dir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            _, err = proc.communicate()
+            raise RuntimeError(f"server exited early: {err!r}")
+        try:
+            status, _ = raw_call(port, "GET", "/health", timeout=1.0)
+            if status == 200:
+                return proc, port
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError("server did not become healthy")
+
+
+def _stop_process(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc is not None:
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
+
+class Stage2TakeoverTests(AsOfBase):
+    def _build_stage2_export(self):
+        data_dir = os.path.join(self.tmp.name, "stage2-data")
+        proc, port = _start_stage_server(STAGE2, data_dir)
+        try:
+            status, payload = api_call(
+                port, "POST", "/_test/reset", body=reset_body()
+            )
+            self.assertEqual(status, 204, payload)
+
+            def call(path, token, key, body, expect):
+                status, out = api_call(
+                    port, "POST", path, token=token, key=key, body=body
+                )
+                self.assertEqual(status, expect, (path, out))
+                return out
+
+            release_response = call(
+                "/releases",
+                "feed-token",
+                "r1",
+                {"package": "p", "version": "1.0.0", "day": 0},
+                201,
+            )
+            call(
+                "/releases",
+                "feed-token",
+                "r2",
+                {"ecosystem": "plain", "package": "p", "version": "2.0.0", "day": 0},
+                201,
+            )
+            call(
+                "/releases",
+                "feed-token",
+                "r3",
+                {
+                    "ecosystem": "wren",
+                    "package": "libz",
+                    "version": "1.0.0",
+                    "day": 0,
+                },
+                201,
+            )
+            call(
+                "/releases",
+                "feed-token",
+                "r4",
+                {
+                    "ecosystem": "wren",
+                    "package": "libz",
+                    "version": "2.0.0",
+                    "day": 0,
+                },
+                201,
+            )
+            call(
+                "/advisories",
+                "feed-token",
+                "a1",
+                {
+                    "advisory_id": "A1",
+                    "package": "p",
+                    "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                    "severity": 70,
+                    "likelihood": 10,
+                    "day": 0,
+                },
+                201,
+            )
+            call(
+                "/deployments/d1/scans",
+                "scanner-token",
+                "s1",
+                {
+                    "day": 0,
+                    "packages": [
+                        {"package": "p", "version": "1.0.0"},
+                        {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+                    ],
+                },
+                200,
+            )
+            call(
+                "/advisories/A1/exploited",
+                "feed-token",
+                "e1",
+                {"day": 2},
+                200,
+            )
+            call(
+                "/deployments/d1/changes",
+                "ops-token",
+                "c1",
+                {"day": 3, "criticality": 5},
+                200,
+            )
+            call("/plans", "ops-token", "p1", {"day": 4, "slots": 4}, 201)
+            call(
+                "/freezes",
+                "ops-token",
+                "f1",
+                {"deployment_id": "d1", "from": 5, "until": 6, "day": 4},
+                201,
+            )
+            call(
+                "/yanks",
+                "feed-token",
+                "y1",
+                {"package": "p", "version": "1.0.0", "day": 5},
+                200,
+            )
+            call(
+                "/deployments/d1/scans",
+                "scanner-token",
+                "s2",
+                {
+                    "day": 5,
+                    "packages": [
+                        {"package": "p", "version": "2.0.0"},
+                        {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+                    ],
+                },
+                200,
+            )
+            status, export = api_call(port, "GET", "/_test/export")
+            self.assertEqual(status, 200)
+            doc = json.loads(export)
+            self.assertEqual(doc["format"], "exposure-stage2-export")
+            self.assertEqual(doc["version"], 3)
+            self.assertEqual(doc["schema"], "exposure-stage2-state-v3")
+            return doc, release_response
+        finally:
+            _stop_process(proc)
+
+    def test_stage2_takeover_floor_replay_roundtrip_restart_and_forgeries(self):
+        doc, release_response = self._build_stage2_export()
+        target = self.start_server()
+        status, payload = api_call(target.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(status, 204, payload)
+        exported = json.loads(self.export_raw(target))
+        self.assertEqual(exported["state"]["as_of_floor"], 5)
+        self.assertTrue(
+            all(
+                record.get("legacy_stage2") is True
+                for scope in exported["state"]["idempotency"].values()
+                for record in scope.values()
+            )
+        )
+
+        for path in (
+            "/exposures?as_of=0",
+            "/summary?as_of=4",
+            "/deployments/d1?as_of=4",
+        ):
+            status, payload = self.get(path, server=target)
+            self.assertEqual(status, 422, (path, payload))
+            self.assertEqual(
+                json.loads(payload)["error"]["code"], "validation_failed"
+            )
+        for path in (
+            "/exposures?as_of=5",
+            "/summary?as_of=5",
+            "/deployments/d1?as_of=5",
+            "/exposures",
+            "/summary",
+            "/deployments/d1",
+        ):
+            status, payload = self.get(path, server=target)
+            self.assertEqual(status, 200, (path, payload))
+        status, payload = self.get("/summary?as_of=6", server=target)
+        self.assertEqual(status, 422, payload)
+
+        self.assertEqual(
+            self.get_json("/summary?as_of=5", server=target),
+            self.get_json("/summary", server=target),
+        )
+        at_five = self.get_json("/exposures?as_of=5", server=target)
+        self.assertEqual(at_five["exposures"], [])
+        deployment_at_five = self.get_json(
+            "/deployments/d1?as_of=5", server=target
+        )["deployment"]
+        self.assertEqual(deployment_at_five["criticality"], 5)
+        self.assertEqual(deployment_at_five["last_scan_day"], 5)
+        self.assertEqual(deployment_at_five["packages"][0]["version"], "2.0.0")
+
+        original_headers = {
+            "Authorization": "Bearer feed-token",
+            "Idempotency-Key": "r1",
+            "Content-Type": "application/json",
+        }
+        original_body = json.dumps(
+            {"package": "p", "version": "1.0.0", "day": 0}
+        ).encode()
+        status, replay = raw_call(
+            target.port,
+            "POST",
+            "/releases",
+            headers=original_headers,
+            body_bytes=original_body,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(replay, release_response)
+        self.assertNotIn(b"requires", replay)
+
+        status, payload = api_call(
+            target.port,
+            "POST",
+            "/deployments/d1/scans",
+            token="scanner-token",
+            key="after-takeover",
+            body={
+                "day": 6,
+                "packages": [
+                    {"package": "p", "version": "1.0.0"},
+                    {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            self.get_json("/exposures?as_of=5", server=target)["exposures"], []
+        )
+        reopened = self.get_json("/exposures?as_of=6", server=target)["exposures"]
+        self.assertEqual(len(reopened), 1)
+        self.assertEqual(reopened[0]["opened_day"], 6)
+        status, payload = self.get("/exposures?as_of=4", server=target)
+        self.assertEqual(status, 422, payload)
+        status, payload = self.get("/summary?as_of=5", server=target)
+        self.assertEqual(status, 200, payload)
+
+        roundtrip_doc = json.loads(self.export_raw(target))
+        self.assertEqual(roundtrip_doc["state"]["as_of_floor"], 5)
+        other = self.start_server()
+        status, payload = api_call(other.port, "POST", "/_test/import", body=roundtrip_doc)
+        self.assertEqual(status, 204, payload)
+        self.assertEqual(self.export_raw(other), self.export_raw(target))
+        self.assertEqual(
+            self.get_json("/summary?as_of=5", server=other),
+            self.get_json("/summary?as_of=5", server=target),
+        )
+        self.assertEqual(self.get("/summary?as_of=4", server=other)[0], 422)
+
+        target.kill(9)
+        restarted = self.start_server(data_dir=target.data_dir)
+        self.assertEqual(self.export_raw(restarted), self.export_raw(other))
+        self.assertEqual(self.get("/summary?as_of=4", server=restarted)[0], 422)
+        self.assertEqual(self.get("/summary?as_of=5", server=restarted)[0], 200)
+
+        # Forged stage-2 and taken-over stage-3 documents are rejected atomically.
+        baseline = self.export_raw(restarted)
+
+        def forge(source_doc, state_obj):
+            return recompute_checksum(source_doc, state_obj)
+
+        bad_docs = []
+        for label, bad in [
+            ("format", {**doc, "format": "exposure-stage9-export"}),
+            ("version", {**doc, "version": 2}),
+            ("schema", {**doc, "schema": "exposure-stage2-state-v2"}),
+            ("checksum", {**doc, "checksum": "sha256:" + "0" * 64}),
+        ]:
+            bad_docs.append((label, bad))
+        state = copy.deepcopy(doc["state"])
+        state["scans"][-1]["packages"][0]["version"] = "9.9.9"
+        bad_docs.append(("stage2 scan package", forge(doc, state)))
+        state = copy.deepcopy(doc["state"])
+        state["extra"] = 1
+        bad_docs.append(("stage2 extra state field", forge(doc, state)))
+        state = copy.deepcopy(doc["state"])
+        state["highest_day"] = 6
+        bad_docs.append(("stage2 highest day", forge(doc, state)))
+        for label, mutated in [
+            ("floor lowered", lambda s: s.__setitem__("as_of_floor", 4)),
+            ("floor raised", lambda s: s.__setitem__("as_of_floor", 7)),
+            ("floor removed", lambda s: s.pop("as_of_floor")),
+        ]:
+            state = copy.deepcopy(roundtrip_doc["state"])
+            mutated(state)
+            bad_docs.append((label, forge(roundtrip_doc, state)))
+        state = copy.deepcopy(roundtrip_doc["state"])
+        next(iter(state["idempotency"][next(iter(state["idempotency"]))].values()))[
+            "legacy_stage2"
+        ] = False
+        bad_docs.append(("legacy marker false", forge(roundtrip_doc, state)))
+        state = copy.deepcopy(roundtrip_doc["state"])
+        for scope in state["idempotency"].values():
+            for record in scope.values():
+                record.pop("legacy_stage2", None)
+        bad_docs.append(("legacy markers removed", forge(roundtrip_doc, state)))
+        for label, bad in bad_docs:
+            status, payload = api_call(
+                restarted.port, "POST", "/_test/import", body=bad
+            )
+            self.assertEqual(status, 422, (label, payload))
+            self.assertEqual(
+                json.loads(payload)["error"]["code"], "validation_failed", label
+            )
+            self.assertEqual(self.export_raw(restarted), baseline, label)
+
+        status, payload = api_call(
+            restarted.port, "POST", "/_test/reset", body=reset_body()
+        )
+        self.assertEqual(status, 204, payload)
+        self.assertEqual(self.get("/summary?as_of=0", server=restarted)[0], 200)
+
+    def test_stage2_max_volume_import_stays_under_ten_seconds(self):
+        builder = """
+import json, sys
+sys.path.insert(0, '.')
+from exposure.state import StateStore
+from exposure.api import dispatch
+store = StateStore(sys.argv[1])
+def call(method, path, token=None, key=None, body=None):
+    headers = {}
+    if token is not None:
+        headers['Authorization'] = 'Bearer ' + token
+    if key is not None:
+        headers['Idempotency-Key'] = key
+    data = None if body is None else json.dumps(body).encode('utf-8')
+    status, out = dispatch(store, method, path, '', headers, data)
+    if status not in (200, 201, 204):
+        raise AssertionError((path, status, out[:200]))
+    return out
+teams = [{'team_id': f't{i}', 'token': f'tt{i}'} for i in range(20)]
+deployments = [{'deployment_id': f'd{i:03d}', 'team_id': f't{i % 20}', 'criticality': 1 + (i % 5), 'windows': [0,1,2,3,4,5,6]} for i in range(300)]
+call('POST', '/_test/reset', body={'teams': teams, 'deployments': deployments, 'feed_token': 'feed', 'scanner_token': 'scan', 'ops_token': 'ops'})
+packages = [f'pkg{i:03d}' for i in range(100)]
+versions = ['1.0.0'] + [f'2.{j}.0' for j in range(29)]
+for pi, package in enumerate(packages):
+    for j, version in enumerate(versions):
+        call('POST', '/releases', 'feed', f'r-{pi}-{j}', {'package': package, 'version': version, 'day': 0})
+severities = [90, 80, 70, 60, 50, 40]
+for pi, package in enumerate(packages):
+    for k in range(6):
+        call('POST', '/advisories', 'feed', f'a-{pi}-{k}', {'advisory_id': f'A{pi:03d}-{k}', 'package': package, 'ranges': [{'introduced': '1.0.0', 'fixed': '2.0.0'}], 'severity': severities[k], 'likelihood': 100, 'day': 0})
+for i in range(300):
+    chosen = list(dict.fromkeys(packages[(i * 3 + j) % 100] for j in range(30)))
+    call('POST', f'/deployments/d{i:03d}/scans', 'scan', f's-{i}', {'day': 0, 'packages': [{'package': package, 'version': '1.0.0'} for package in chosen]})
+for day in range(180):
+    call('POST', '/plans', 'ops', f'plan-{day}', {'day': day, 'slots': 4})
+with open(sys.argv[2], 'wb') as handle:
+    handle.write(store.export_bytes())
+"""
+        build_dir = tempfile.mkdtemp(dir=self.tmp.name)
+        export_path = os.path.join(build_dir, "stage2-maxvol.json")
+        result = subprocess.run(
+            [sys.executable, "-c", builder, os.path.join(build_dir, "data"), export_path],
+            cwd=STAGE2,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
+        with open(export_path, "rb") as handle:
+            doc_bytes = handle.read()
+        doc = json.loads(doc_bytes)
+        self.assertEqual(doc["format"], "exposure-stage2-export")
+        self.assertEqual(len(doc["state"]["exposures"]), 54000)
+        self.assertEqual(len(doc["state"]["plans"]), 180)
+        target = self.start_server()
+        started = time.perf_counter()
+        status, payload = raw_call(
+            target.port,
+            "POST",
+            "/_test/import",
+            headers={"Content-Type": "application/json"},
+            body_bytes=doc_bytes,
+            timeout=60.0,
+        )
+        elapsed = time.perf_counter() - started
+        self.assertEqual(status, 204, payload)
+        self.assertLess(elapsed, 10.0, f"stage-2 max-volume import took {elapsed:.3f}s")
+        self.assertEqual(
+            self.get("/summary?as_of=178", token="ops", server=target)[0], 422
+        )
+        status, payload = self.get("/summary?as_of=179", token="ops", server=target)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload)["open_exposures"], 54000)
+
+    def test_stage2_export_from_stage1_takeover_imports(self):
+        data_dir = os.path.join(self.tmp.name, "stage1-data")
+        proc, port = _start_stage_server(STAGE1, data_dir)
+        try:
+            status, payload = api_call(
+                port, "POST", "/_test/reset", body=reset_body()
+            )
+            self.assertEqual(status, 204, payload)
+
+            def legacy_call(path, token, key, body, expect):
+                status, out = api_call(
+                    port, "POST", path, token=token, key=key, body=body
+                )
+                self.assertEqual(status, expect, (path, out))
+
+            legacy_call(
+                "/releases",
+                "feed-token",
+                "r1",
+                {"package": "p", "version": "1.0.0", "day": 0},
+                201,
+            )
+            legacy_call(
+                "/advisories",
+                "feed-token",
+                "a1",
+                {
+                    "advisory_id": "A1",
+                    "package": "p",
+                    "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                    "severity": 70,
+                    "likelihood": 10,
+                    "day": 0,
+                },
+                201,
+            )
+            legacy_call(
+                "/deployments/d1/scans",
+                "scanner-token",
+                "s1",
+                {"day": 0, "packages": [{"package": "p", "version": "1.0.0"}]},
+                200,
+            )
+            legacy_call(
+                "/plans", "ops-token", "p1", {"day": 1, "slots": 1}, 201
+            )
+            status, export = api_call(port, "GET", "/_test/export")
+            self.assertEqual(status, 200)
+            legacy_doc = json.loads(export)
+        finally:
+            _stop_process(proc)
+        stage2_dir = os.path.join(self.tmp.name, "stage2-data")
+        proc, port = _start_stage_server(STAGE2, stage2_dir)
+        try:
+            status, payload = api_call(
+                port, "POST", "/_test/import", body=legacy_doc
+            )
+            self.assertEqual(status, 204, payload)
+            status, export = api_call(port, "GET", "/_test/export")
+            self.assertEqual(status, 200)
+            stage2_doc = json.loads(export)
+            self.assertIn("legacy_stage1_keys", stage2_doc["state"])
+        finally:
+            _stop_process(proc)
+
+        target = self.start_server()
+        status, payload = api_call(
+            target.port, "POST", "/_test/import", body=stage2_doc
+        )
+        self.assertEqual(status, 204, payload)
+        self.assertEqual(self.get("/summary?as_of=0", server=target)[0], 422)
+        self.assertEqual(self.get("/summary?as_of=1", server=target)[0], 200)
+        status, payload = api_call(
+            target.port,
+            "POST",
+            "/releases",
+            token="feed-token",
+            key="r1",
+            body={"package": "p", "version": "1.0.0", "day": 0},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(
+            payload,
+            b'{"release":{"day":0,"package":"p","version":"1.0.0"}}',
+        )

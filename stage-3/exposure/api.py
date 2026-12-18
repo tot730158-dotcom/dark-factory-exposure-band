@@ -690,7 +690,9 @@ def _handle_get_deployment(
         raise not_found("deployment not found")
     if caller.kind == "team" and deployment["team_id"] != caller.team_id:
         raise not_found("deployment not found")
-    as_of = _parse_as_of_query(query, state["highest_day"])
+    as_of = _parse_as_of_query(
+        query, state["highest_day"], state.get("as_of_floor", 0)
+    )
     if as_of is None:
         return 200, json_bytes({"deployment": _deployment_view(deployment)})
     record = store.get_history_index().deployment_at(deployment_id, as_of)
@@ -755,7 +757,7 @@ def _handle_changes(
     )
 
 
-def _parse_as_of_value(text: str, highest_day: int) -> int:
+def _parse_as_of_value(text: str, highest_day: int, floor: int = 0) -> int:
     if _DAY_QUERY_RE.fullmatch(text) is None:
         raise validation_error(
             "as_of must be an integer day from 0 to the highest accepted day"
@@ -766,14 +768,14 @@ def _parse_as_of_value(text: str, highest_day: int) -> int:
         raise validation_error(
             "as_of must be an integer day from 0 to the highest accepted day"
         ) from exc
-    if value > highest_day:
+    if value > highest_day or value < floor:
         raise validation_error(
             "as_of must be an integer day from 0 to the highest accepted day"
         )
     return value
 
 
-def _parse_as_of_query(query: str, highest_day: int) -> int | None:
+def _parse_as_of_query(query: str, highest_day: int, floor: int = 0) -> int | None:
     if query == "":
         return None
     try:
@@ -791,10 +793,10 @@ def _parse_as_of_query(query: str, highest_day: int) -> int | None:
         params[key] = value
     if "as_of" not in params:
         return None
-    return _parse_as_of_value(params["as_of"], highest_day)
+    return _parse_as_of_value(params["as_of"], highest_day, floor)
 
 
-def _parse_exposure_query(query: str, highest_day: int):
+def _parse_exposure_query(query: str, highest_day: int, floor: int = 0):
     if query == "":
         return None, None, 100, None, None
     try:
@@ -838,7 +840,7 @@ def _parse_exposure_query(query: str, highest_day: int):
     if len(as_of_values) > 1:
         raise validation_error("duplicate query parameter: as_of")
     as_of = (
-        _parse_as_of_value(as_of_values[0], highest_day)
+        _parse_as_of_value(as_of_values[0], highest_day, floor)
         if as_of_values
         else None
     )
@@ -850,7 +852,7 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
     caller = authenticate(state, headers)
     require_may(caller, ("team", "ops"))
     deployment_filter, ecosystem_filter, limit, after, as_of = _parse_exposure_query(
-        query, state["highest_day"]
+        query, state["highest_day"], state.get("as_of_floor", 0)
     )
     if deployment_filter is not None:
         deployment = state["deployments"].get(deployment_filter)
@@ -1004,7 +1006,9 @@ def _handle_summary(store: StateStore, headers: Any, query: str):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("ops",))
-    as_of = _parse_as_of_query(query, state["highest_day"])
+    as_of = _parse_as_of_query(
+        query, state["highest_day"], state.get("as_of_floor", 0)
+    )
     if as_of is not None:
         return 200, json_bytes(store.get_history_index().summary(as_of))
     if store._summary_cache is not None:
