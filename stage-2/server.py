@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from exposure import api
+from exposure.dashboard import DASHBOARD_CONTENT_TYPE, DASHBOARD_HTML_BYTES
 from exposure.errors import ApiError, validation_error
 from exposure.jsonio import json_bytes
 from exposure.state import StateStore
@@ -155,17 +156,22 @@ class ExposureHandler(BaseHTTPRequestHandler):
 
     def _route(
         self, method: str, path: str, query: str, body: bytes
-    ) -> tuple[int, bytes | None]:
+    ) -> tuple[int, bytes | None, str]:
         store = self.server.store
         if method == "GET" and path == "/health":
-            return 200, json_bytes({"status": "ok"})
+            return 200, json_bytes({"status": "ok"}), "application/json"
+        if method in ("GET", "HEAD") and path == "/dashboard":
+            return 200, DASHBOARD_HTML_BYTES, DASHBOARD_CONTENT_TYPE
         with store.lock:
-            return api.dispatch(store, method, path, query, self.headers, body)
+            status, payload = api.dispatch(store, method, path, query, self.headers, body)
+            return status, payload, "application/json"
 
-    def _send(self, status: int, body: bytes | None) -> None:
+    def _send(
+        self, status: int, body: bytes | None, content_type: str = "application/json"
+    ) -> None:
         self.send_response(status)
         if body is not None:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body is not None and self.command != "HEAD":
@@ -178,10 +184,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
             split = urlsplit(self.path)
-            status, response_body = self._route(method, split.path, split.query, body)
-            self._send(status, response_body)
+            status, response_body, content_type = self._route(
+                method, split.path, split.query, body
+            )
+            self._send(status, response_body, content_type)
         except ApiError as exc:
-            self._send(exc.status, json_bytes(exc.envelope()))
+            self._send(exc.status, json_bytes(exc.envelope()), "application/json")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:
@@ -197,6 +205,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
                             }
                         }
                     ),
+                    "application/json",
                 )
             except Exception:
                 self.close_connection = True
