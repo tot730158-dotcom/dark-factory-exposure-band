@@ -901,6 +901,79 @@ class Stage1TakeoverTests(unittest.TestCase):
             finally:
                 target.stop()
 
+    def test_success_request_highest_day_lowering_rejected(self):
+        with tempfile.TemporaryDirectory() as s1_dir:
+            s1 = Server(s1_dir, cwd=STAGE1).start()
+            try:
+                status, payload = api_call(s1.port, "POST", "/_test/reset", body=reset_body())
+                self.assertEqual(status, 204, payload)
+                rec = Stage1Recorder(s1.port)
+                rec.post("/releases", "feed", "r1", {"package": "p", "version": "1.0.0", "day": 0}, 201)
+                rec.post("/releases", "feed", "r2", {"package": "p", "version": "2.0.0", "day": 1}, 201)
+                rec.post("/releases", "feed", "r3", {"package": "p", "version": "3.0.0", "day": 2}, 201)
+                rec.post("/releases", "feed", "r4", {"package": "p", "version": "4.0.0", "day": 3}, 201)
+                stage1_doc = json.loads(api_call(s1.port, "GET", "/_test/export")[1])
+            finally:
+                s1.stop()
+        self.assertEqual(
+            [
+                stage1_doc["state"]["idempotency"]["feed"][key][
+                    "request_highest_day"
+                ]
+                for key in ("r1", "r2", "r3", "r4")
+            ],
+            [0, 0, 1, 2],
+        )
+        with tempfile.TemporaryDirectory() as s2_dir:
+            target = Server(s2_dir).start()
+            try:
+                status, payload = api_call(target.port, "POST", "/_test/reset", body=reset_body())
+                self.assertEqual(status, 204, payload)
+                status, baseline = api_call(target.port, "GET", "/_test/export")
+                for key, new_highest in [
+                    ("r4", 1),
+                    ("r4", 0),
+                    ("r3", 0),
+                ]:
+                    forged = copy.deepcopy(stage1_doc)
+                    forged["state"]["idempotency"]["feed"][key][
+                        "request_highest_day"
+                    ] = new_highest
+                    forged["checksum"] = stage1_checksum(forged)
+                    status, out = api_call(
+                        target.port, "POST", "/_test/import", body=forged
+                    )
+                    assert_error(self, status, out, 422, "validation_failed")
+                    status, current = api_call(target.port, "GET", "/_test/export")
+                    self.assertEqual(current, baseline)
+                # Genuine stage-1 history still imports.
+                status, payload = api_call(
+                    target.port, "POST", "/_test/import", body=stage1_doc
+                )
+                self.assertEqual(status, 204, payload)
+                # Native stage-2 success lowering is also rejected.
+                status, raw = api_call(target.port, "GET", "/_test/export")
+                baseline_state = json.loads(raw)["state"]
+                forged_state = copy.deepcopy(baseline_state)
+                forged_state["idempotency"]["feed"]["r4"][
+                    "request_highest_day"
+                ] = 1
+                forged_doc = {
+                    "format": FORMAT,
+                    "version": VERSION,
+                    "schema": SCHEMA,
+                    "state": forged_state,
+                    "checksum": stage2_checksum(forged_state),
+                }
+                status, out = api_call(
+                    target.port, "POST", "/_test/import", body=forged_doc
+                )
+                assert_error(self, status, out, 422, "validation_failed")
+                status, current = api_call(target.port, "GET", "/_test/export")
+                self.assertEqual(current, raw)
+            finally:
+                target.stop()
+
     def test_native_stale_refusal_marked_legacy_requires_legacy_history(self):
         with tempfile.TemporaryDirectory() as s2_dir:
             target = Server(s2_dir).start()

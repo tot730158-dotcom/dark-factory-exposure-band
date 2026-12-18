@@ -2167,17 +2167,37 @@ def _validate_idempotency_record(
     scan_match = _SCAN_PATH_RE.fullmatch(path)
     change_match = _CHANGE_PATH_RE.fullmatch(path)
     is_success = _record_is_success(path, status)
-    effective_success_count = success_day_counts.get(request_highest_day, 0)
     raw_request_day = (
         request_body.get("day") if type(request_body) is dict else None
     )
-    if (
-        is_success
-        and is_int(raw_request_day)
-        and raw_request_day == request_highest_day
-    ):
-        effective_success_count -= 1
-    if request_highest_day != 0 and effective_success_count <= 0:
+    if is_success and is_int(raw_request_day):
+        success_day = raw_request_day
+        if request_highest_day > success_day:
+            raise validation_error(
+                f"{field}.request_highest_day exceeds the success request day"
+            )
+        if success_day == 0:
+            if request_highest_day != 0:
+                raise validation_error(
+                    f"{field}.request_highest_day conflicts with accepted history"
+                )
+        else:
+            earlier_days = [
+                day for day in success_day_counts if day < success_day
+            ]
+            highest_prior_day = max(earlier_days) if earlier_days else 0
+            same_day_count = success_day_counts.get(success_day, 0)
+            if request_highest_day == highest_prior_day:
+                pass
+            elif request_highest_day == success_day and same_day_count >= 2:
+                pass
+            else:
+                raise validation_error(
+                    f"{field}.request_highest_day conflicts with accepted history"
+                )
+    elif request_highest_day != 0 and success_day_counts.get(
+        request_highest_day, 0
+    ) <= 0:
         raise validation_error(
             f"{field}.request_highest_day conflicts with accepted history"
         )
