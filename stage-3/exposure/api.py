@@ -14,8 +14,9 @@ from .auth import (
 )
 from .errors import ApiError, conflict, not_found, validation_error
 from .jsonio import json_bytes, parse_json_object
-from .plans import PlanCandidateIndex, build_candidate_index, frozen_deployments_for_day
+from .plans import frozen_deployments_for_day
 from .requirements import DeploymentRequirementGraph, build_release_catalog
+from .stage3_plans import Stage3PlanSelector
 from .state import StateStore
 from .validation import (
     fix_by_offset,
@@ -829,6 +830,10 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
         exposures = [
             state["exposures"][key] for key in store.sorted_exposure_keys()
         ]
+        deployment_packages = {
+            deployment_id: deployment["packages"]
+            for deployment_id, deployment in state["deployments"].items()
+        }
         deployment_values = {
             deployment_id: (deployment["criticality"], deployment["windows"])
             for deployment_id, deployment in state["deployments"].items()
@@ -838,19 +843,19 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
             for advisory_id, advisory in state["advisories"].items()
             if advisory["exploited_day"] is not None
         }
-        candidates = build_candidate_index(
+        return Stage3PlanSelector(
             exposures,
+            deployment_packages,
             deployment_values,
             state["advisories"],
             state["releases"],
             exploited_ids,
             state["yanks"],
         )
-        return PlanCandidateIndex(candidates)
 
-    index = store.get_plan_candidates(build_index)
+    selector = store.get_plan_candidates(build_index)
     frozen = frozen_deployments_for_day(state["freezes"], day)
-    return index.select(day, slots, frozen)
+    return selector.select(day, slots, frozen)
 
 def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state

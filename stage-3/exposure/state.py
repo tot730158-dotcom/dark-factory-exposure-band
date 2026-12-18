@@ -12,8 +12,8 @@ from typing import Any
 
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
-from .plans import PlanCandidateIndex, build_candidate_index, compute_plan_upgrades
 from .requirements import DeploymentRequirementGraph
+from .stage3_plans import Stage3PlanSelector, plan_rule3_valid
 from .stage1 import (
     STAGE1_FORMAT,
     convert_stage1_document,
@@ -1204,7 +1204,7 @@ def _validate_plan_policies(
     for change in changes:
         first_change_by_dep.setdefault(change["deployment_id"], change)
     exposure_sim_cache: dict[int, dict] = {}
-    candidate_index_cache: dict[tuple, PlanCandidateIndex] = {}
+    selector_cache: dict[tuple, tuple] = {}
 
     for key, plan in plans.items():
         context = contexts.get(key)
@@ -1322,14 +1322,15 @@ def _validate_plan_policies(
                 )
             continue
         cache_key = (
+            day,
             event_seq,
             release_count,
             change_count,
             yank_count,
-            exploited_context,
+            tuple(sorted(exploited_set)),
         )
-        index = candidate_index_cache.get(cache_key)
-        if index is None:
+        prepared = selector_cache.get(cache_key)
+        if prepared is None:
             exposures_at_plan = exposure_sim_cache.get(event_seq)
             if exposures_at_plan is None:
                 exposures_at_plan = _simulate_open_exposures(
@@ -1341,7 +1342,16 @@ def _validate_plan_policies(
                     compute_via=False,
                 )
                 exposure_sim_cache[event_seq] = exposures_at_plan
+            packages_by_dep: dict[str, list[dict]] = {
+                deployment_id: [] for deployment_id in deployments
+            }
+            for scan in scans:
+                if scan["event_seq"] <= event_seq:
+                    packages_by_dep[scan["deployment_id"]] = [
+                        dict(item) for item in scan["packages"]
+                    ]
             releases_available = releases[:release_count]
+            yanks_available = yanks[:yank_count]
             changes_available = changes[:change_count]
             changes_by_dep: dict[str, list[dict]] = {}
             for change in changes_available:
@@ -1360,21 +1370,46 @@ def _validate_plan_policies(
                         criticality = change["criticality"]
                         windows = list(change["windows"])
                 deployment_values[deployment_id] = (criticality, windows)
-            ordered_exposures = sorted(
-                exposures_at_plan.values(),
-                key=lambda item: (item["deployment_id"], item["advisory_id"]),
-            )
-            candidates = build_candidate_index(
-                ordered_exposures,
+            selector = Stage3PlanSelector(
+                list(exposures_at_plan.values()),
+                packages_by_dep,
                 deployment_values,
                 advisories,
                 releases_available,
                 exploited_set,
-                yanks[:yank_count],
+                yanks_available,
             )
-            index = PlanCandidateIndex(candidates)
-            candidate_index_cache[cache_key] = index
-        expected = index.select(day, plan["slots"], frozen_at_acceptance)
+            prepared = (
+                selector,
+                packages_by_dep,
+                deployment_values,
+                releases_available,
+                yanks_available,
+            )
+            selector_cache[cache_key] = prepared
+        (
+            selector,
+            packages_by_dep,
+            deployment_values,
+            releases_available,
+            yanks_available,
+        ) = prepared
+        if any(
+            release.get("requires") for release in releases_available
+        ) and not plan_rule3_valid(
+            day,
+            plan["slots"],
+            plan["upgrades"],
+            packages_by_dep,
+            deployment_values,
+            releases_available,
+            yanks_available,
+            frozen_at_acceptance,
+        ):
+            raise validation_error(
+                f"plan {key} upgrades violate rule 3"
+            )
+        expected = selector.select(day, plan["slots"], frozen_at_acceptance)
         if plan["upgrades"] != expected:
             raise validation_error(
                 f"plan {key} upgrades do not match deterministic policy and rule 4"
