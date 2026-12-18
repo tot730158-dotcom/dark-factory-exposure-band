@@ -2062,6 +2062,23 @@ def _validate_legacy_idempotency_record(
     raise validation_error(f"{field}.path is not a supported stage-1 idempotent endpoint")
 
 
+def _record_is_success(path: str, status: int) -> bool:
+    return (
+        (path == "/tokens" and status == 200)
+        or (path == "/releases" and status == 201)
+        or (path == "/advisories" and status == 201)
+        or (
+            _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path) is not None
+            and status == 200
+        )
+        or (_SCAN_PATH_RE.fullmatch(path) is not None and status == 200)
+        or (_CHANGE_PATH_RE.fullmatch(path) is not None and status == 200)
+        or (path == "/plans" and status == 201)
+        or (path == "/yanks" and status == 200)
+        or (path == "/freezes" and status == 201)
+    )
+
+
 def _validate_idempotency_record(
     caller_key: str,
     scope_key: str,
@@ -2081,6 +2098,7 @@ def _validate_idempotency_record(
     freezes: list[dict],
     freeze_day_cache: dict,
     success_day_counts: dict[int, int],
+    legacy_success_day_counts: dict[int, int],
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(
@@ -2148,17 +2166,7 @@ def _validate_idempotency_record(
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
     change_match = _CHANGE_PATH_RE.fullmatch(path)
-    is_success = (
-        (path == "/tokens" and status == 200)
-        or (path == "/releases" and status == 201)
-        or (path == "/advisories" and status == 201)
-        or (exploited_match is not None and status == 200)
-        or (scan_match is not None and status == 200)
-        or (change_match is not None and status == 200)
-        or (path == "/plans" and status == 201)
-        or (path == "/yanks" and status == 200)
-        or (path == "/freezes" and status == 201)
-    )
+    is_success = _record_is_success(path, status)
     effective_success_count = success_day_counts.get(request_highest_day, 0)
     raw_request_day = (
         request_body.get("day") if type(request_body) is dict else None
@@ -2185,6 +2193,18 @@ def _validate_idempotency_record(
             raise validation_error(
                 f"{field} legacy record must have zero yank and freeze context"
             )
+        if request_highest_day != 0:
+            legacy_effective = legacy_success_day_counts.get(request_highest_day, 0)
+            if (
+                is_success
+                and is_int(raw_request_day)
+                and raw_request_day == request_highest_day
+            ):
+                legacy_effective -= 1
+            if legacy_effective <= 0:
+                raise validation_error(
+                    f"{field}.request_highest_day conflicts with legacy accepted history"
+                )
         _validate_legacy_idempotency_record(
             field,
             caller_key,
@@ -2801,6 +2821,25 @@ def _validate_idempotency(
     plan_success_days = []
     yank_day_cache: dict[int, tuple[int, int]] = {}
     freeze_day_cache: dict[int, tuple[int, int]] = {}
+    legacy_success_day_counts: dict[int, int] = {}
+    for scope in raw.values():
+        if type(scope) is not dict:
+            continue
+        for record in scope.values():
+            if (
+                type(record) is not dict
+                or record.get("legacy_stage1") is not True
+            ):
+                continue
+            if not _record_is_success(record.get("path"), record.get("status")):
+                continue
+            body = record.get("request_body")
+            if type(body) is dict:
+                body_day = body.get("day")
+                if is_int(body_day) and body_day >= 0:
+                    legacy_success_day_counts[body_day] = (
+                        legacy_success_day_counts.get(body_day, 0) + 1
+                    )
 
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
@@ -2838,6 +2877,7 @@ def _validate_idempotency(
                 freezes,
                 freeze_day_cache,
                 success_day_counts,
+                legacy_success_day_counts,
             )
             new_scope[key] = record
             path = record["path"]

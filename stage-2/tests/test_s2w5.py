@@ -901,6 +901,143 @@ class Stage1TakeoverTests(unittest.TestCase):
             finally:
                 target.stop()
 
+    def test_native_stale_refusal_marked_legacy_requires_legacy_history(self):
+        with tempfile.TemporaryDirectory() as s2_dir:
+            target = Server(s2_dir).start()
+            try:
+                status, payload = api_call(
+                    target.port,
+                    "POST",
+                    "/_test/reset",
+                    body=reset_body(
+                        deployments=[
+                            {
+                                "deployment_id": "d1",
+                                "team_id": "t1",
+                                "criticality": 3,
+                                "windows": [0, 1, 2, 3, 4, 5, 6],
+                            }
+                        ],
+                        teams=[{"team_id": "t1", "token": "tt1"}],
+                    ),
+                )
+                self.assertEqual(status, 204, payload)
+                for key, body, expected in [
+                    ("r1", {"package": "p", "version": "1.0.0", "day": 0}, 201),
+                    ("r2", {"package": "p", "version": "2.0.0", "day": 1}, 201),
+                    ("nstale", {"package": "p", "version": "3.0.0", "day": 0}, 409),
+                ]:
+                    status, payload = api_call(
+                        target.port,
+                        "POST",
+                        "/releases",
+                        token="feed",
+                        key=key,
+                        body=body,
+                    )
+                    self.assertEqual(status, expected, payload)
+                status, raw_baseline = api_call(target.port, "GET", "/_test/export")
+                baseline = json.loads(raw_baseline)
+                self.assertEqual(
+                    baseline["state"]["idempotency"]["feed"]["nstale"][
+                        "request_highest_day"
+                    ],
+                    1,
+                )
+                state_obj = copy.deepcopy(baseline["state"])
+                state_obj["idempotency"]["feed"]["nstale"]["legacy_stage1"] = True
+                state_obj["legacy_stage1_keys"] = [["feed", "nstale"]]
+                forged = {
+                    "format": FORMAT,
+                    "version": VERSION,
+                    "schema": SCHEMA,
+                    "state": state_obj,
+                    "checksum": stage2_checksum(state_obj),
+                }
+                status, out = api_call(
+                    target.port, "POST", "/_test/import", body=forged
+                )
+                assert_error(self, status, out, 422, "validation_failed")
+                status, current = api_call(target.port, "GET", "/_test/export")
+                self.assertEqual(current, raw_baseline)
+            finally:
+                target.stop()
+
+        # Same on a genuine stage-1 takeover where day 1 is a native success.
+        with tempfile.TemporaryDirectory() as s1_dir:
+            s1 = Server(s1_dir, cwd=STAGE1).start()
+            try:
+                status, payload = api_call(
+                    s1.port,
+                    "POST",
+                    "/_test/reset",
+                    body=reset_body(
+                        deployments=[
+                            {
+                                "deployment_id": "d1",
+                                "team_id": "t1",
+                                "criticality": 3,
+                                "windows": [0, 1, 2, 3, 4, 5, 6],
+                            }
+                        ],
+                        teams=[{"team_id": "t1", "token": "tt1"}],
+                    ),
+                )
+                self.assertEqual(status, 204, payload)
+                rec = Stage1Recorder(s1.port)
+                rec.post("/releases", "feed", "r1", {"package": "p", "version": "1.0.0", "day": 0}, 201)
+                stage1_doc = json.loads(api_call(s1.port, "GET", "/_test/export")[1])
+            finally:
+                s1.stop()
+        with tempfile.TemporaryDirectory() as s2_dir:
+            target = Server(s2_dir).start()
+            try:
+                status, payload = api_call(
+                    target.port, "POST", "/_test/import", body=stage1_doc
+                )
+                self.assertEqual(status, 204, payload)
+                status, payload = api_call(
+                    target.port,
+                    "POST",
+                    "/releases",
+                    token="feed",
+                    key="r2",
+                    body={"package": "p", "version": "2.0.0", "day": 1},
+                )
+                self.assertEqual(status, 201, payload)
+                status, payload = api_call(
+                    target.port,
+                    "POST",
+                    "/releases",
+                    token="feed",
+                    key="nstale",
+                    body={"package": "p", "version": "3.0.0", "day": 0},
+                )
+                assert_error(self, status, payload, 409, "stale_time")
+                status, raw_baseline = api_call(target.port, "GET", "/_test/export")
+                baseline = json.loads(raw_baseline)
+                state_obj = copy.deepcopy(baseline["state"])
+                state_obj["idempotency"]["feed"]["nstale"]["legacy_stage1"] = True
+                state_obj["legacy_stage1_keys"] = [
+                    ["feed", "nstale"],
+                    ["feed", "r1"],
+                ]
+                forged = {
+                    "format": FORMAT,
+                    "version": VERSION,
+                    "schema": SCHEMA,
+                    "state": state_obj,
+                    "checksum": stage2_checksum(state_obj),
+                }
+                status, out = api_call(
+                    target.port, "POST", "/_test/import", body=forged
+                )
+                assert_error(self, status, out, 422, "validation_failed")
+                status, current = api_call(target.port, "GET", "/_test/export")
+                self.assertEqual(current, raw_baseline)
+            finally:
+                target.stop()
+
     def test_stage2_takeover_export_legacy_marker_and_shape_tampering(self):
         with tempfile.TemporaryDirectory() as s1_dir:
             s1 = Server(s1_dir, cwd=STAGE1).start()
