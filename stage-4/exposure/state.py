@@ -1721,7 +1721,6 @@ def _validate_plan_policies(
             release_count,
             change_count,
             yank_count,
-            acceptance_count,
             tuple(sorted(accepted_at_plan)),
             tuple(sorted(exploited_set)),
         )
@@ -4818,50 +4817,96 @@ def _validate_idempotency(
             "acceptances and idempotency success records disagree"
         )
     if acceptances:
-        exposure_event_pairs = []
+        scans_by_dep: dict[str, list[dict]] = {}
         for scan in scans:
-            exposure_event_pairs.append(
-                (scan["event_seq"], scan["accept_seq"])
+            scans_by_dep.setdefault(scan["deployment_id"], []).append(scan)
+        amendments_by_aid: dict[str, list[dict]] = {}
+        for amendment in sorted(
+            amendments, key=lambda item: item["accept_seq"]
+        ):
+            amendments_by_aid.setdefault(amendment["advisory_id"], []).append(
+                amendment
             )
-        for advisory in advisories.values():
-            exposure_event_pairs.append(
-                (advisory["event_seq"], advisory["accept_seq"])
-            )
-        for amendment in amendments:
-            exposure_event_pairs.append(
-                (amendment["event_seq"], amendment["accept_seq"])
-            )
+        withdrawals_by_aid: dict[str, list[dict]] = {}
         for withdrawal in withdrawals:
-            exposure_event_pairs.append(
-                (withdrawal["event_seq"], withdrawal["accept_seq"])
+            withdrawals_by_aid.setdefault(
+                withdrawal["advisory_id"], []
+            ).append(withdrawal)
+        parsed_published_cache: dict[str, tuple] = {}
+        parsed_amendment_cache: dict[tuple, tuple] = {}
+
+        def parsed_amendment_ranges(
+            amendment: dict, ecosystem: str
+        ) -> tuple:
+            cache_key = (
+                amendment["advisory_id"],
+                amendment["accept_seq"],
             )
-        exposure_event_pairs.sort()
-        acceptance_exposure_cache: dict[int, dict] = {}
-        event_index = 0
-        cutoff_event_seq = 0
+            cached = parsed_amendment_cache.get(cache_key)
+            if cached is None:
+                cached = _parse_timeline_ranges(
+                    amendment["ranges"], ecosystem
+                )
+                parsed_amendment_cache[cache_key] = cached
+            return cached
+
         for acceptance in acceptances:
             accept_position = acceptance["accept_seq"]
-            while (
-                event_index < len(exposure_event_pairs)
-                and exposure_event_pairs[event_index][1] < accept_position
-            ):
-                cutoff_event_seq = exposure_event_pairs[event_index][0]
-                event_index += 1
-            exposures_at = acceptance_exposure_cache.get(cutoff_event_seq)
-            if exposures_at is None:
-                exposures_at = _simulate_open_exposures(
-                    deployments,
-                    advisories,
-                    scans,
-                    releases,
-                    amendments,
-                    withdrawals,
-                    max_event_seq=cutoff_event_seq,
-                    compute_via=False,
+            deployment_id = acceptance["deployment_id"]
+            advisory_id = acceptance["advisory_id"]
+            advisory = advisories.get(advisory_id)
+            if advisory is None:
+                raise validation_error(
+                    "acceptance references an unknown advisory"
                 )
-                acceptance_exposure_cache[cutoff_event_seq] = exposures_at
-            key = f"{acceptance['deployment_id']}/{acceptance['advisory_id']}"
-            if key not in exposures_at:
+            if advisory["accept_seq"] >= accept_position:
+                raise validation_error(
+                    "acceptance references an advisory published later"
+                )
+            if any(
+                withdrawal["accept_seq"] < accept_position
+                for withdrawal in withdrawals_by_aid.get(advisory_id, ())
+            ):
+                raise validation_error(
+                    "acceptance references a withdrawn advisory"
+                )
+            running: dict[tuple[str, str], str] = {}
+            dep_scans = [
+                scan
+                for scan in scans_by_dep.get(deployment_id, ())
+                if scan["accept_seq"] < accept_position
+            ]
+            if dep_scans:
+                latest_scan = max(
+                    dep_scans,
+                    key=lambda scan: (scan["day"], scan["event_seq"]),
+                )
+                for item in latest_scan["packages"]:
+                    running[(item["ecosystem"], item["package"])] = item[
+                        "version"
+                    ]
+            version = running.get(
+                (advisory["ecosystem"], advisory["package"])
+            )
+            if version is None:
+                raise validation_error(
+                    "acceptance does not reference an exposure open at its acceptance moment"
+                )
+            ecosystem = advisory["ecosystem"]
+            parsed_ranges = parsed_published_cache.get(advisory_id)
+            if parsed_ranges is None:
+                parsed_ranges = _parse_timeline_ranges(
+                    advisory["published_ranges"], ecosystem
+                )
+                parsed_published_cache[advisory_id] = parsed_ranges
+            for amendment in amendments_by_aid.get(advisory_id, ()):
+                if amendment["accept_seq"] < accept_position:
+                    parsed_ranges = parsed_amendment_ranges(
+                        amendment, ecosystem
+                    )
+            if not version_in_parsed_ranges(
+                version, parsed_ranges, ecosystem
+            ):
                 raise validation_error(
                     "acceptance does not reference an exposure open at its acceptance moment"
                 )

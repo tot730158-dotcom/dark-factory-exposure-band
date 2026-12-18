@@ -63,8 +63,20 @@ curl -i http://127.0.0.1:8080/health
 curl -i http://127.0.0.1:8080/dashboard
 ```
 
+## Stage 4 endpoints
+
+- `POST /advisories/{advisory_id}/amendments` and `POST /advisories/{advisory_id}/withdrawal` (feed, `Idempotency-Key`): revise ranges/severity or withdraw an advisory; advisory responses always include `amended_day`, `withdrawn_day` and current `ranges`/`severity`.
+- `POST /advisories/{advisory_id}/exploited` accepts optional `since` (0..flag `day`, not before publication) and sets `exploited_day` to `since`, or to the flag day when omitted.
+- `POST /deployments/{deployment_id}/scans` accepts a `day` up to 14 below the highest accepted day; lower days return `409 stale_time`. Other state-changing endpoints keep the strict stale-day rule.
+- `GET /exposures` and `GET /summary` accept `as_of` and, together with `as_of`, `known` (`as_of` <= `known` <= highest accepted day) for acceptance-order historical views. `GET /deployments/{deployment_id}` accepts `as_of` only.
+- `POST /acceptances` (team for its own deployments, or ops, `Idempotency-Key`) accepts the risk of an open exposure from its request day through `until`; exposure responses include `accepted_until`, and accepted exposures are not overdue and have weight 0 on days they are covered.
+- Plans leave exposures accepted on the plan day off the ranked list and do not count them for rule 4. A plan never changes what a deployment runs; only scans change running packages.
+
 ## State transfer endpoints
 
-- `GET /_test/export` returns the full self-describing Stage 4 state document (`exposure-stage4-export` v5).
-- `POST /_test/import` restores a document produced by this service's export or a legacy Stage 1, Stage 2 or Stage 3 export (atomic; invalid or forged documents return `422` and change nothing). After a Stage 2 or Stage 3 takeover, `as_of` earlier than the highest recorded day is `422 validation_failed`.
+- `GET /_test/export` returns the full self-describing Stage 4 state document (`exposure-stage4-export` v5), including amendments, withdrawals, acceptances, scans/events, plans, history and idempotency replay records.
+- `POST /_test/import` restores a document produced by this service's export or a legacy Stage 1, Stage 2 or Stage 3 export (atomic; invalid or forged documents return `422 validation_failed` and change nothing).
+  - After a Stage 2 takeover, `as_of` earlier than the highest recorded day is `422 validation_failed`.
+  - After a Stage 3 takeover, a scan dated before the highest recorded day in the document is `409 stale_time` (the normal 14-day late-scan window does not apply below that floor), and `known` must be at least that recorded day; earlier `known` is `422 validation_failed`.
+  - Completed responses recorded before an export repeat exactly when replayed, including legacy Stage 1/2/3 response shapes.
 - `POST /_test/reset` replaces all state with the supplied teams/deployments/tokens topology.
