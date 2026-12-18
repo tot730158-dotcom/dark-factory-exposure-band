@@ -259,8 +259,7 @@ class AuthAndRoutingTests(W2Base):
     def test_path_and_route_edges(self):
         # Unknown routes and wrong methods are 404 JSON.
         for method, path in [("GET", "/tokens"), ("POST", "/advisories/A1"),
-                             ("POST", "/plans"), ("GET", "/summary"),
-                             ("POST", "/deployments/d1/scans")]:
+                             ("POST", "/plans"), ("GET", "/summary")]:
             status, payload = api_call(self.port, method, path, token="ops-token", body={})
             self.assert_error(status, payload, 404, "not_found")
         # Unknown path id vs invalid path id for feed exploited.

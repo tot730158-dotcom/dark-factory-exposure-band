@@ -202,3 +202,49 @@ def validate_token_body(body: Any) -> dict:
         day = validate_day(body["day"], "day")
         return {"kind": "team", "team_id": team_id, "token": token, "day": day}
     raise validation_error("body must name exactly one of role or team_id")
+
+def fix_by_offset(severity: int) -> int:
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    if severity >= 40:
+        return 90
+    return 180
+
+
+def validate_scan_body(body: Any) -> dict:
+    require_object(body, ("day", "packages"))
+    day = validate_day(body["day"], "day")
+    raw_packages = body["packages"]
+    if type(raw_packages) is not list:
+        raise validation_error("packages must be a list")
+    seen = set()
+    packages = []
+    for index, item in enumerate(raw_packages):
+        field = f"packages[{index}]"
+        require_object(item, ("package", "version"), field=field)
+        package = validate_package(item["package"], f"{field}.package")
+        version = validate_version(item["version"], f"{field}.version")
+        if package in seen:
+            raise validation_error(f"duplicate package in packages: {package}")
+        seen.add(package)
+        packages.append({"package": package, "version": version})
+    return {"day": day, "packages": packages}
+
+
+def validate_change_body(body: Any) -> dict:
+    if type(body) is not dict:
+        raise validation_error("body must be an object")
+    require_object(body, ("day",), ("criticality", "windows"))
+    day = validate_day(body["day"], "day")
+    if "criticality" not in body and "windows" not in body:
+        raise validation_error("body must include criticality or windows")
+    criticality = None
+    windows = None
+    if "criticality" in body:
+        criticality = validate_criticality(body["criticality"], "criticality")
+    if "windows" in body:
+        windows = validate_windows(body["windows"], "windows")
+    return {"day": day, "criticality": criticality, "windows": windows}
+

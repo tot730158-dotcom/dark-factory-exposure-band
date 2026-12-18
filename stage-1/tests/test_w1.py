@@ -277,7 +277,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(state["releases"], [])
         self.assertEqual(state["advisories"], {})
         self.assertEqual(state["scans"], [])
-        self.assertEqual(state["exposures"], [])
+        self.assertEqual(state["changes"], [])
+        self.assertEqual(state["exposures"], {})
         self.assertEqual(state["plans"], {})
         self.assertEqual(state["idempotency"], {})
 

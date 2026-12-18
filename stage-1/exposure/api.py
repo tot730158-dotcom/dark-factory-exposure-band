@@ -4,28 +4,36 @@ from __future__ import annotations
 
 import re
 from typing import Any, Callable
+from urllib.parse import parse_qsl
 
 from .auth import (
-    accept_day,
     authenticate,
     check_repeated_idempotency,
     require_may,
-    store_idempotency_response,
     validate_idempotency_key_header,
 )
-from .errors import ApiError, conflict, not_found
+from .errors import ApiError, conflict, not_found, validation_error
 from .jsonio import json_bytes, parse_json_object
 from .state import StateStore
 from .validation import (
+    fix_by_offset,
     validate_advisory_body,
+    validate_change_body,
+    validate_day,
     validate_exploited_body,
     validate_id,
     validate_release_body,
+    validate_scan_body,
     validate_token_body,
+    version_in_ranges,
 )
 
 _ADVISORY_EXPLOITED_PATH = re.compile(r"^/advisories/([^/]*)/exploited$")
 _ADVISORY_PATH = re.compile(r"^/advisories/([^/]*)$")
+_DEPLOYMENT_PATH = re.compile(r"^/deployments/([^/]*)$")
+_SCAN_PATH_RE_DISPATCH = re.compile(r"^/deployments/([^/]*)/scans$")
+_CHANGE_PATH_RE_DISPATCH = re.compile(r"^/deployments/([^/]*)/changes$")
+_LIMIT_RE = re.compile(r"0|[1-9][0-9]*")
 
 
 def _advisory_view(advisory: dict) -> dict:
@@ -40,11 +48,43 @@ def _advisory_view(advisory: dict) -> dict:
     }
 
 
+def _deployment_view(deployment: dict) -> dict:
+    return {
+        "deployment_id": deployment["deployment_id"],
+        "team_id": deployment["team_id"],
+        "criticality": deployment["criticality"],
+        "windows": list(deployment["windows"]),
+        "packages": [dict(item) for item in deployment["packages"]],
+        "last_scan_day": deployment["last_scan_day"],
+    }
+
+
+def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
+    return {
+        "deployment_id": exposure["deployment_id"],
+        "advisory_id": exposure["advisory_id"],
+        "package": advisory["package"],
+        "version": exposure["version"],
+        "opened_day": exposure["opened_day"],
+        "fix_by": exposure["fix_by"],
+        "exploited": advisory["exploited_day"] is not None,
+        "overdue": highest_day > exposure["fix_by"],
+    }
+
+
 def _store_refusal(store, caller, key, path, body, status, code, message):
-    state = store.state
+    tx = store.begin()
     response = {"error": {"code": code, "message": message}}
-    store_idempotency_response(state, caller, key, path, body, status, response)
-    store.persist()
+    tx.set(
+        ["idempotency", caller.key, key],
+        {
+            "path": path,
+            "request_body": body,
+            "status": status,
+            "response_body": response,
+        },
+    )
+    store.commit(tx)
     return status, json_bytes(response)
 
 
@@ -56,7 +96,7 @@ def _run_idempotent(
     *,
     allowed: tuple[str, ...],
     validate_body: Callable[[Any], dict],
-    state_action: Callable[[Any, dict, Any], tuple[int, dict]],
+    state_action: Callable[[Any, dict, Any, Any], tuple[int, dict]],
     path_check: Callable[[Any], Any] | None = None,
 ):
     state = store.state
@@ -81,23 +121,34 @@ def _run_idempotent(
             "stale_time",
             "day is lower than the highest accepted day",
         )
+    tx = store.begin()
     try:
-        status, response = state_action(caller, parsed, context)
+        status, response = state_action(caller, parsed, context, tx)
     except ApiError as exc:
+        if tx.ops:
+            raise
         if exc.status in (404, 409):
             return _store_refusal(
                 store, caller, key, path, body, exc.status, exc.code, exc.message
             )
         raise
-    store_idempotency_response(state, caller, key, path, body, status, response)
-    store.persist()
+    tx.set(
+        ["idempotency", caller.key, key],
+        {
+            "path": path,
+            "request_body": body,
+            "status": status,
+            "response_body": response,
+        },
+    )
+    store.commit(tx)
     return status, json_bytes(response)
 
 
 def _handle_tokens(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state
 
-    def state_action(caller, parsed, context):
+    def state_action(caller, parsed, context, tx):
         if parsed["kind"] == "team":
             if parsed["team_id"] not in state["teams"]:
                 raise not_found("team not found")
@@ -107,28 +158,30 @@ def _handle_tokens(store: StateStore, headers: Any, path: str, body_bytes: bytes
         day = parsed["day"]
         if parsed["kind"] == "team":
             team_id = parsed["team_id"]
-            team = state["teams"][team_id]
+            team = dict(state["teams"][team_id])
             old_token = team["token"]
             team["token"] = new_token
+            tx.set(["teams", team_id], team)
             role = "team"
             response = {"token": {"team_id": team_id, "day": day}}
         else:
             role = parsed["role"]
             team_id = None
             old_token = state[f"{role}_token"]
-            state[f"{role}_token"] = new_token
+            tx.set([f"{role}_token"], new_token)
             response = {"token": {"role": role, "day": day}}
-        state["token_changes"].append(
+        tx.append(
+            ["token_changes"],
             {
                 "role": role,
                 "team_id": team_id,
                 "old_token": old_token,
                 "new_token": new_token,
                 "day": day,
-            }
+            },
         )
-        state["used_tokens"] = sorted(set(state["used_tokens"]) | {new_token})
-        accept_day(state, day, 200)
+        tx.set(["used_tokens"], sorted(set(state["used_tokens"]) | {new_token}))
+        tx.accept_day(day, 200)
         return 200, response
 
     return _run_idempotent(
@@ -145,7 +198,7 @@ def _handle_tokens(store: StateStore, headers: Any, path: str, body_bytes: bytes
 def _handle_releases(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state
 
-    def state_action(caller, parsed, context):
+    def state_action(caller, parsed, context, tx):
         package = parsed["package"]
         version = parsed["version"]
         day = parsed["day"]
@@ -154,8 +207,11 @@ def _handle_releases(store: StateStore, headers: Any, path: str, body_bytes: byt
             for item in state["releases"]
         ):
             raise conflict("already_released", "package version is already released")
-        state["releases"].append({"package": package, "version": version, "day": day})
-        accept_day(state, day, 201)
+        tx.append(
+            ["releases"],
+            {"package": package, "version": version, "day": day},
+        )
+        tx.accept_day(day, 201)
         return 201, {"release": {"package": package, "version": version, "day": day}}
 
     return _run_idempotent(
@@ -172,7 +228,7 @@ def _handle_releases(store: StateStore, headers: Any, path: str, body_bytes: byt
 def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state
 
-    def state_action(caller, parsed, context):
+    def state_action(caller, parsed, context, tx):
         advisory_id = parsed["advisory_id"]
         if advisory_id in state["advisories"]:
             raise conflict("already_exists", "advisory already exists")
@@ -186,8 +242,23 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
             "published_day": day,
             "exploited_day": None,
         }
-        state["advisories"][advisory_id] = advisory
-        accept_day(state, day, 201)
+        tx.set(["advisories", advisory_id], advisory)
+        offset = fix_by_offset(advisory["severity"])
+        for deployment_id, deployment in state["deployments"].items():
+            for item in deployment["packages"]:
+                if item["package"] != advisory["package"]:
+                    continue
+                if version_in_ranges(item["version"], advisory["ranges"]):
+                    exposure = {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "opened_day": day,
+                        "fix_by": day + offset,
+                        "version": item["version"],
+                    }
+                    tx.set(["exposures", f"{deployment_id}/{advisory_id}"], exposure)
+                break
+        tx.accept_day(day, 201)
         return 201, {"advisory": _advisory_view(advisory)}
 
     return _run_idempotent(
@@ -215,14 +286,17 @@ def _handle_exploited(
         advisory = state["advisories"].get(advisory_id)
         if advisory is None:
             raise not_found("advisory not found")
-        return advisory
+        return advisory_id
 
-    def state_action(caller, parsed, advisory):
-        if advisory["exploited_day"] is not None:
+    def state_action(caller, parsed, context, tx):
+        current = state["advisories"][advisory_id]
+        if current["exploited_day"] is not None:
             raise conflict("already_exploited", "advisory is already flagged as exploited")
         day = parsed["day"]
+        advisory = dict(current)
         advisory["exploited_day"] = day
-        accept_day(state, day, 200)
+        tx.set(["advisories", advisory_id], advisory)
+        tx.accept_day(day, 200)
         return 200, {"advisory": _advisory_view(advisory)}
 
     return _run_idempotent(
@@ -246,6 +320,244 @@ def _handle_get_advisory(store: StateStore, headers: Any, advisory_id: str):
     if advisory is None:
         raise not_found("advisory not found")
     return 200, json_bytes({"advisory": _advisory_view(advisory)})
+
+
+def _handle_scans(
+    store: StateStore,
+    headers: Any,
+    path: str,
+    deployment_id: str,
+    body_bytes: bytes,
+):
+    state = store.state
+
+    def path_check(caller):
+        validate_id(deployment_id, "deployment_id")
+        if deployment_id not in state["deployments"]:
+            raise not_found("deployment not found")
+        return deployment_id
+
+    def state_action(caller, parsed, context, tx):
+        day = parsed["day"]
+        release_pairs = {(r["package"], r["version"]) for r in state["releases"]}
+        for item in parsed["packages"]:
+            if (item["package"], item["version"]) not in release_pairs:
+                raise conflict(
+                    "unknown_release",
+                    "scan lists a package version that has not been released",
+                )
+        new_packages = sorted(
+            ({"package": item["package"], "version": item["version"]} for item in parsed["packages"]),
+            key=lambda item: item["package"],
+        )
+        running = {item["package"]: item["version"] for item in new_packages}
+
+        new_hold: dict[str, str] = {}
+        for advisory_id, advisory in state["advisories"].items():
+            version = running.get(advisory["package"])
+            if version is not None and version_in_ranges(version, advisory["ranges"]):
+                new_hold[advisory_id] = version
+
+        prefix = f"{deployment_id}/"
+        old_exposures: dict[str, dict] = {}
+        for key, exposure in state["exposures"].items():
+            if key.startswith(prefix):
+                old_exposures[exposure["advisory_id"]] = exposure
+
+        for advisory_id in old_exposures:
+            if advisory_id not in new_hold:
+                tx.delete(["exposures", f"{deployment_id}/{advisory_id}"])
+        for advisory_id, version in new_hold.items():
+            old = old_exposures.get(advisory_id)
+            if old is not None:
+                if old["version"] != version:
+                    updated = dict(old)
+                    updated["version"] = version
+                    tx.set(["exposures", f"{deployment_id}/{advisory_id}"], updated)
+            else:
+                advisory = state["advisories"][advisory_id]
+                exposure = {
+                    "deployment_id": deployment_id,
+                    "advisory_id": advisory_id,
+                    "opened_day": day,
+                    "fix_by": day + fix_by_offset(advisory["severity"]),
+                    "version": version,
+                }
+                tx.set(["exposures", f"{deployment_id}/{advisory_id}"], exposure)
+
+        deployment = dict(state["deployments"][deployment_id])
+        deployment["packages"] = new_packages
+        deployment["last_scan_day"] = day
+        tx.set(["deployments", deployment_id], deployment)
+        tx.append(
+            ["scans"],
+            {
+                "deployment_id": deployment_id,
+                "day": day,
+                "packages": [dict(item) for item in new_packages],
+                "source": "direct",
+            },
+        )
+        tx.accept_day(day, 200)
+        return 200, {"deployment": _deployment_view(deployment)}
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("scanner",),
+        validate_body=validate_scan_body,
+        path_check=path_check,
+        state_action=state_action,
+    )
+
+
+def _handle_get_deployment(store: StateStore, headers: Any, deployment_id: str):
+    state = store.state
+    caller = authenticate(state, headers)
+    require_may(caller, ("team", "ops"))
+    validate_id(deployment_id, "deployment_id")
+    deployment = state["deployments"].get(deployment_id)
+    if deployment is None:
+        raise not_found("deployment not found")
+    if caller.kind == "team" and deployment["team_id"] != caller.team_id:
+        raise not_found("deployment not found")
+    return 200, json_bytes({"deployment": _deployment_view(deployment)})
+
+
+def _handle_changes(
+    store: StateStore,
+    headers: Any,
+    path: str,
+    deployment_id: str,
+    body_bytes: bytes,
+):
+    state = store.state
+
+    def path_check(caller):
+        validate_id(deployment_id, "deployment_id")
+        if deployment_id not in state["deployments"]:
+            raise not_found("deployment not found")
+        return deployment_id
+
+    def state_action(caller, parsed, context, tx):
+        day = parsed["day"]
+        current = state["deployments"][deployment_id]
+        criticality = (
+            parsed["criticality"]
+            if parsed["criticality"] is not None
+            else current["criticality"]
+        )
+        windows = (
+            list(parsed["windows"])
+            if parsed["windows"] is not None
+            else list(current["windows"])
+        )
+        deployment = dict(current)
+        deployment["criticality"] = criticality
+        deployment["windows"] = windows
+        tx.set(["deployments", deployment_id], deployment)
+        tx.append(
+            ["changes"],
+            {
+                "deployment_id": deployment_id,
+                "day": day,
+                "criticality": criticality,
+                "windows": list(windows),
+            },
+        )
+        tx.accept_day(day, 200)
+        return 200, {"deployment": _deployment_view(deployment)}
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("ops",),
+        validate_body=validate_change_body,
+        path_check=path_check,
+        state_action=state_action,
+    )
+
+
+def _parse_exposure_query(query: str) -> tuple[str | None, int, tuple[str, str] | None]:
+    if query == "":
+        return None, 100, None
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, encoding="utf-8", errors="strict")
+    except Exception as exc:
+        raise validation_error("malformed query string") from exc
+    params: dict[str, str] = {}
+    for key, value in pairs:
+        if key not in ("deployment_id", "limit", "after"):
+            raise validation_error(f"unknown query parameter: {key}")
+        if key in params:
+            raise validation_error(f"duplicate query parameter: {key}")
+        params[key] = value
+    deployment_id = None
+    limit = 100
+    after = None
+    if "deployment_id" in params:
+        deployment_id = validate_id(params["deployment_id"], "deployment_id")
+    if "limit" in params:
+        text = params["limit"]
+        if _LIMIT_RE.fullmatch(text) is None:
+            raise validation_error("limit must be an integer from 1 to 500")
+        limit = int(text)
+        if limit < 1 or limit > 500:
+            raise validation_error("limit must be an integer from 1 to 500")
+    if "after" in params:
+        parts = params["after"].split("/")
+        if len(parts) != 2:
+            raise validation_error("after must be <deployment_id>/<advisory_id>")
+        after = (
+            validate_id(parts[0], "after deployment_id"),
+            validate_id(parts[1], "after advisory_id"),
+        )
+    return deployment_id, limit, after
+
+
+def _handle_exposures(store: StateStore, headers: Any, query: str):
+    state = store.state
+    caller = authenticate(state, headers)
+    require_may(caller, ("team", "ops"))
+    deployment_filter, limit, after = _parse_exposure_query(query)
+    if deployment_filter is not None:
+        deployment = state["deployments"].get(deployment_filter)
+        if deployment is None:
+            raise not_found("deployment not found")
+        if caller.kind == "team" and deployment["team_id"] != caller.team_id:
+            raise not_found("deployment not found")
+    exposures = []
+    for key in store.sorted_exposure_keys():
+        exposure = state["exposures"][key]
+        deployment_id = exposure["deployment_id"]
+        advisory_id = exposure["advisory_id"]
+        deployment = state["deployments"][deployment_id]
+        if caller.kind == "team" and deployment["team_id"] != caller.team_id:
+            continue
+        if deployment_filter is not None and deployment_id != deployment_filter:
+            continue
+        if after is not None:
+            after_dep, after_adv = after
+            if not (
+                deployment_id > after_dep
+                or (deployment_id == after_dep and advisory_id > after_adv)
+            ):
+                continue
+        exposures.append(exposure)
+    page = exposures[:limit]
+    views = [
+        _exposure_view(
+            exposure,
+            state["advisories"][exposure["advisory_id"]],
+            state["highest_day"],
+        )
+        for exposure in page
+    ]
+    return 200, json_bytes({"exposures": views, "has_more": len(exposures) > limit})
 
 
 def dispatch(
@@ -278,8 +590,24 @@ def dispatch(
     if method == "POST" and match is not None:
         return _handle_exploited(store, headers, path, match.group(1), body_bytes)
 
+    match = _SCAN_PATH_RE_DISPATCH.fullmatch(path)
+    if method == "POST" and match is not None:
+        return _handle_scans(store, headers, path, match.group(1), body_bytes)
+
+    match = _CHANGE_PATH_RE_DISPATCH.fullmatch(path)
+    if method == "POST" and match is not None:
+        return _handle_changes(store, headers, path, match.group(1), body_bytes)
+
     match = _ADVISORY_PATH.fullmatch(path)
     if method == "GET" and match is not None:
         return _handle_get_advisory(store, headers, match.group(1))
 
+    match = _DEPLOYMENT_PATH.fullmatch(path)
+    if method == "GET" and match is not None:
+        return _handle_get_deployment(store, headers, match.group(1))
+
+    if method == "GET" and path == "/exposures":
+        return _handle_exposures(store, headers, query)
+
     raise not_found("route not found")
+
