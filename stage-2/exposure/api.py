@@ -27,6 +27,7 @@ from .validation import (
     validate_release_body,
     validate_scan_body,
     validate_token_body,
+    validate_yank_body,
 )
 from .versions import (
     optional_ecosystem,
@@ -120,6 +121,7 @@ def _store_refusal(
             "plan_release_count": 0,
             "plan_change_count": 0,
             "plan_exploited_advisories": [],
+            "request_yank_count": len(store.state["yanks"]),
         },
     )
     store.commit(tx)
@@ -161,6 +163,7 @@ def _run_idempotent(
             "day is lower than the highest accepted day",
             request_highest_day,
         )
+    request_yank_count = len(state["yanks"])
     tx = store.begin()
     try:
         status, response = state_action(caller, parsed, context, tx)
@@ -193,6 +196,7 @@ def _run_idempotent(
         "plan_release_count": 0,
         "plan_change_count": 0,
         "plan_exploited_advisories": [],
+        "request_yank_count": request_yank_count,
     }
     if path == "/plans" and status == 201:
         record["plan_event_seq"] = _next_event_seq(state) - 1
@@ -345,6 +349,67 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
         body_bytes,
         allowed=("feed",),
         validate_body=validate_advisory_body,
+        state_action=state_action,
+    )
+
+
+def _handle_yanks(store: StateStore, headers: Any, path: str, body_bytes: bytes):
+    state = store.state
+
+    def state_action(caller, parsed, context, tx):
+        ecosystem = parsed["ecosystem"]
+        package = parsed["package"]
+        version = parsed["version"]
+        day = parsed["day"]
+        target_release = None
+        for release in state["releases"]:
+            if (
+                release["ecosystem"] == ecosystem
+                and release["package"] == package
+                and same_version(ecosystem, release["version"], version)
+            ):
+                target_release = release
+                break
+        if target_release is None:
+            exc = conflict(
+                "unknown_release",
+                "yank lists a version that has not been released",
+            )
+            exc.idempotency_extra = {
+                "unreleased_pairs": [
+                    {
+                        "ecosystem": ecosystem,
+                        "package": package,
+                        "version": version,
+                    }
+                ]
+            }
+            raise exc
+        released_text = target_release["version"]
+        for yank in state["yanks"]:
+            if (
+                yank["ecosystem"] == ecosystem
+                and yank["package"] == package
+                and same_version(ecosystem, yank["version"], released_text)
+            ):
+                raise conflict("already_yanked", "release is already yanked")
+        record = {
+            "ecosystem": ecosystem,
+            "package": package,
+            "version": released_text,
+            "day": day,
+        }
+        tx.append(["yanks"], dict(record))
+        tx.accept_day(day, 200)
+        return 200, {"yank": dict(record)}
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("feed",),
+        validate_body=validate_yank_body,
         state_action=state_action,
     )
 
@@ -713,6 +778,7 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
             state["advisories"],
             state["releases"],
             exploited_ids,
+            state["yanks"],
         )
         return PlanCandidateIndex(candidates)
 
@@ -808,6 +874,8 @@ def dispatch(
         return _handle_releases(store, headers, path, body_bytes)
     if method == "POST" and path == "/advisories":
         return _handle_advisories(store, headers, path, body_bytes)
+    if method == "POST" and path == "/yanks":
+        return _handle_yanks(store, headers, path, body_bytes)
 
     match = _ADVISORY_EXPLOITED_PATH.fullmatch(path)
     if method == "POST" and match is not None:

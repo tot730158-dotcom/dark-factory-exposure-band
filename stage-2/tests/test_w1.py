@@ -385,7 +385,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(status, 204)
         doc = self.export(source)
         self.assertEqual(doc["format"], "exposure-stage2-export")
-        self.assertEqual(doc["version"], 1)
+        self.assertEqual(doc["version"], 2)
         self.assertTrue(doc["checksum"].startswith("sha256:"))
         self.assertEqual(len(doc["checksum"]), len("sha256:") + 64)
 
@@ -400,7 +400,7 @@ class ServiceTests(unittest.TestCase):
             payload = {
                 "format": "exposure-stage2-export",
                 "version": 1,
-                "schema": "exposure-stage2-state",
+                "schema": "exposure-stage2-state-v2",
                 "state": state_obj,
             }
             canonical = json.dumps(
@@ -418,7 +418,7 @@ class ServiceTests(unittest.TestCase):
             {k: v for k, v in doc.items() if k != "checksum"},
             {k: v for k, v in doc.items() if k != "state"},
             {**doc, "format": "other"},
-            {**doc, "version": 2},
+            {**doc, "version": 3},
             {**doc, "version": True},
             {**doc, "schema": "other"},
             {**doc, "checksum": "sha256:" + "0" * 64},

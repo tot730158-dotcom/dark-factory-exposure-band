@@ -116,16 +116,18 @@ class PlanCandidateIndex:
         return upgrades
 
 
-def build_release_index(releases: list[dict]) -> dict[tuple[str, str], list[tuple]]:
+def build_release_index(
+    releases: list[dict], yanked_keys: set | None = None
+) -> dict[tuple[str, str], list[tuple]]:
     release_versions: dict[tuple[str, str], list[tuple]] = {}
     for release in releases:
         ecosystem = release["ecosystem"]
         key = (ecosystem, release["package"])
+        parsed = parse_version(ecosystem, release["version"])
+        if yanked_keys and (ecosystem, release["package"], parsed) in yanked_keys:
+            continue
         release_versions.setdefault(key, []).append(
-            (
-                parse_version(ecosystem, release["version"]),
-                release["version"],
-            )
+            (parsed, release["version"])
         )
     for versions in release_versions.values():
         versions.sort(key=lambda item: item[0])
@@ -138,8 +140,20 @@ def build_candidate_index(
     advisories: dict[str, dict],
     releases: list[dict],
     exploited_ids: set[str],
+    yanks: list[dict] | None = None,
 ) -> list[tuple]:
-    release_versions = build_release_index(releases)
+    yanked_keys: set = set()
+    if yanks:
+        for yank in yanks:
+            ecosystem = yank["ecosystem"]
+            yanked_keys.add(
+                (
+                    ecosystem,
+                    yank["package"],
+                    parse_version(ecosystem, yank["version"]),
+                )
+            )
+    release_versions = build_release_index(releases, yanked_keys)
 
     advisory_ranges: dict[str, list[tuple]] = {}
     for advisory_id, advisory in advisories.items():
@@ -229,6 +243,7 @@ def compute_plan_upgrades(
     advisories: dict[str, dict],
     releases: list[dict],
     exploited_ids: set[str],
+    yanks: list[dict] | None = None,
 ) -> list[dict]:
     if slots <= 0:
         return []
@@ -236,6 +251,6 @@ def compute_plan_upgrades(
         exposures, key=lambda item: (item["deployment_id"], item["advisory_id"])
     )
     candidates = build_candidate_index(
-        ordered, deployment_values, advisories, releases, exploited_ids
+        ordered, deployment_values, advisories, releases, exploited_ids, yanks
     )
     return PlanCandidateIndex(candidates).select(day, slots)

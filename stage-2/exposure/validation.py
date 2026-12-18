@@ -246,6 +246,20 @@ def validate_change_body(body: Any) -> dict:
     return {"day": day, "criticality": criticality, "windows": windows}
 
 
+def validate_yank_body(body: Any) -> dict:
+    require_object(body, ("package", "version", "day"), ("ecosystem",))
+    ecosystem = optional_ecosystem(body, "ecosystem")
+    package = validate_package(body["package"], "package")
+    version = validate_version(body["version"], ecosystem, "version")
+    day = validate_day(body["day"], "day")
+    return {
+        "ecosystem": ecosystem,
+        "package": package,
+        "version": version,
+        "day": day,
+    }
+
+
 def validate_plan_body(body: Any) -> dict:
     require_object(body, ("day", "slots"))
     day = validate_day(body["day"], "day")

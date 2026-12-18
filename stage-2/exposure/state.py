@@ -32,6 +32,7 @@ from .validation import (
     validate_token,
     validate_token_body,
     validate_windows,
+    validate_yank_body,
 )
 from .versions import (
     parse_version,
@@ -42,8 +43,8 @@ from .versions import (
 )
 
 FORMAT = "exposure-stage2-export"
-VERSION = 1
-SCHEMA = "exposure-stage2-state"
+VERSION = 2
+SCHEMA = "exposure-stage2-state-v2"
 
 STATE_KEYS = (
     "highest_day",
@@ -54,6 +55,7 @@ STATE_KEYS = (
     "deployments",
     "used_tokens",
     "releases",
+    "yanks",
     "advisories",
     "scans",
     "changes",
@@ -113,6 +115,7 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "plan_release_count",
     "plan_change_count",
     "plan_exploited_advisories",
+    "request_yank_count",
 )
 
 
@@ -128,6 +131,17 @@ def _build_release_catalog(releases: list[dict]) -> dict[tuple[str, str], dict]:
 def _find_release(catalog: dict, ecosystem: str, package: str, version: str):
     parsed = parse_version(ecosystem, version)
     return catalog.get((ecosystem, package), {}).get(parsed)
+
+
+def _yank_day_bounds(yanks: list[dict], day: int) -> tuple[int, int]:
+    before = 0
+    through = 0
+    for yank in yanks:
+        if yank["day"] < day:
+            before += 1
+        if yank["day"] <= day:
+            through += 1
+    return before, through
 
 
 def _check_record_request_day(
@@ -163,6 +177,7 @@ def empty_state() -> dict:
         "deployments": {},
         "used_tokens": [],
         "releases": [],
+        "yanks": [],
         "advisories": {},
         "scans": [],
         "changes": [],
@@ -267,6 +282,7 @@ def validate_reset_body(body: Any) -> dict:
         "deployments": deployments,
         "used_tokens": sorted(seen_tokens),
         "releases": [],
+        "yanks": [],
         "advisories": {},
         "scans": [],
         "changes": [],
@@ -311,6 +327,53 @@ def _validate_releases(raw: Any, highest_day: int) -> list[dict]:
             }
         )
     return releases
+
+
+def _validate_yanks(
+    raw: Any, release_catalog: dict, highest_day: int
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.yanks must be a list")
+    yanks = []
+    seen: dict[tuple[str, str], set] = {}
+    last_day = -1
+    for index, item in enumerate(raw):
+        field = f"state.yanks[{index}]"
+        require_object(item, ("ecosystem", "package", "version", "day"), field=field)
+        ecosystem = validate_ecosystem(item["ecosystem"], f"{field}.ecosystem")
+        package = validate_package(item["package"], f"{field}.package")
+        version = validate_version(item["version"], ecosystem, f"{field}.version")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.yanks days must be nondecreasing")
+        last_day = day
+        release = _find_release(release_catalog, ecosystem, package, version)
+        if release is None:
+            raise validation_error(f"{field} references an unreleased package version")
+        if release["version"] != version:
+            raise validation_error(
+                f"{field}.version must be the exact released version text"
+            )
+        if day < release["day"]:
+            raise validation_error(f"{field}.day precedes the release day")
+        parsed_versions = seen.setdefault((ecosystem, package), set())
+        parsed = parse_version(ecosystem, version)
+        if parsed in parsed_versions:
+            raise validation_error(
+                f"duplicate yank: {ecosystem} {package} {version}"
+            )
+        parsed_versions.add(parsed)
+        yanks.append(
+            {
+                "ecosystem": ecosystem,
+                "package": package,
+                "version": version,
+                "day": day,
+            }
+        )
+    return yanks
 
 
 def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
@@ -911,12 +974,13 @@ def _validate_plans(
 
 def _validate_plan_policies(
     plans: dict[str, dict],
-    contexts: dict[str, tuple[int, int, int, tuple[str, ...]]],
+    contexts: dict[str, tuple[int, int, int, int, tuple[str, ...]]],
     deployments: dict[str, dict],
     releases: list[dict],
     advisories: dict[str, dict],
     scans: list[dict],
     changes: list[dict],
+    yanks: list[dict],
 ) -> None:
     max_event_seq = len(scans) + len(advisories)
     first_change_by_dep: dict[str, dict] = {}
@@ -929,13 +993,21 @@ def _validate_plan_policies(
         context = contexts.get(key)
         if context is None:
             raise validation_error(f"plan {key} has no success idempotency record")
-        event_seq, release_count, change_count, exploited_context = context
+        (
+            event_seq,
+            release_count,
+            change_count,
+            yank_count,
+            exploited_context,
+        ) = context
         if event_seq > max_event_seq:
             raise validation_error(f"plan {key} event_seq context exceeds event history")
         if release_count > len(releases):
             raise validation_error(f"plan {key} release context exceeds release history")
         if change_count > len(changes):
             raise validation_error(f"plan {key} change context exceeds change history")
+        if yank_count > len(yanks):
+            raise validation_error(f"plan {key} yank context exceeds yank history")
         day = plan["day"]
         events_before = sum(
             1 for scan in scans if scan["day"] < day
@@ -963,6 +1035,12 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} change context conflicts with change day ordering"
             )
+        yanks_before = sum(1 for yank in yanks if yank["day"] < day)
+        yanks_through = sum(1 for yank in yanks if yank["day"] <= day)
+        if not (yanks_before <= yank_count <= yanks_through):
+            raise validation_error(
+                f"plan {key} yank context conflicts with yank day ordering"
+            )
         required_exploited = {
             advisory_id
             for advisory_id, advisory in advisories.items()
@@ -986,7 +1064,13 @@ def _validate_plan_policies(
                     f"plan {key} upgrades do not match deterministic policy and rule 4"
                 )
             continue
-        cache_key = (event_seq, release_count, change_count, exploited_context)
+        cache_key = (
+            event_seq,
+            release_count,
+            change_count,
+            yank_count,
+            exploited_context,
+        )
         index = candidate_index_cache.get(cache_key)
         if index is None:
             exposures_at_plan = exposure_sim_cache.get(event_seq)
@@ -1024,6 +1108,7 @@ def _validate_plan_policies(
                 advisories,
                 releases_available,
                 exploited_set,
+                yanks[:yank_count],
             )
             index = PlanCandidateIndex(candidates)
             candidate_index_cache[cache_key] = index
@@ -1274,6 +1359,8 @@ def _validate_idempotency_record(
     plans: dict[str, dict],
     used_tokens: set[str],
     highest_day: int,
+    yanks: list[dict],
+    yank_day_cache: dict,
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(record, _IDEMPOTENCY_RECORD_KEYS, field=field)
@@ -1305,6 +1392,20 @@ def _validate_idempotency_record(
     plan_exploited = record["plan_exploited_advisories"]
     if type(plan_exploited) is not list:
         raise validation_error(f"{field}.plan_exploited_advisories must be a list")
+    request_yank_count = validate_day(
+        record["request_yank_count"], f"{field}.request_yank_count"
+    )
+    if request_yank_count > len(yanks):
+        raise validation_error(f"{field}.request_yank_count exceeds yank history")
+    bounds = yank_day_cache.get(request_highest_day)
+    if bounds is None:
+        bounds = _yank_day_bounds(yanks, request_highest_day)
+        yank_day_cache[request_highest_day] = bounds
+    yanks_before, yanks_through = bounds
+    if not (yanks_before <= request_yank_count <= yanks_through):
+        raise validation_error(
+            f"{field}.request_yank_count conflicts with yank day ordering"
+        )
     if path != "/plans" and (
         plan_event_seq or plan_release_count or plan_change_count or plan_exploited
     ):
@@ -1313,6 +1414,136 @@ def _validate_idempotency_record(
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
     change_match = _CHANGE_PATH_RE.fullmatch(path)
+
+    if path == "/yanks":
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path /yanks is only reachable by feed")
+        parsed = validate_yank_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for /yanks")
+        if status == 200:
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for /yanks")
+            require_object(response_body, ("yank",), field=f"{field}.response_body")
+            yank_obj = response_body["yank"]
+            require_object(
+                yank_obj,
+                ("ecosystem", "package", "version", "day"),
+                field=f"{field}.response_body.yank",
+            )
+            eco = validate_ecosystem(
+                yank_obj["ecosystem"], f"{field}.response_body.yank.ecosystem"
+            )
+            pkg = validate_package(
+                yank_obj["package"], f"{field}.response_body.yank.package"
+            )
+            ver = validate_version(
+                yank_obj["version"], eco, f"{field}.response_body.yank.version"
+            )
+            yday = validate_day(yank_obj["day"], f"{field}.response_body.yank.day")
+            if (
+                eco != parsed["ecosystem"]
+                or pkg != parsed["package"]
+                or yday != parsed["day"]
+            ):
+                raise validation_error(f"{field} yank response does not match request")
+            if request_yank_count >= len(yanks):
+                raise validation_error(
+                    f"{field} yank success record has no matching yank"
+                )
+            stored = yanks[request_yank_count]
+            if stored != {
+                "ecosystem": eco,
+                "package": pkg,
+                "version": ver,
+                "day": yday,
+            }:
+                raise validation_error(f"{field} yank response does not match stored yank")
+            if not same_version(eco, ver, parsed["version"]):
+                raise validation_error(
+                    f"{field} yank response version does not match request version"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "unknown_release", "already_yanked"):
+                raise validation_error(f"{field} 409 response code is invalid for /yanks")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if code == "unknown_release":
+                if len(unreleased_pairs) != 1:
+                    raise validation_error(
+                        f"{field} unknown_release refusal needs one unreleased pair"
+                    )
+                pair = unreleased_pairs[0]
+                sub = f"{field}.unreleased_pairs[0]"
+                require_object(pair, ("ecosystem", "package", "version"), field=sub)
+                eco = validate_ecosystem(pair["ecosystem"], f"{sub}.ecosystem")
+                pkg = validate_package(pair["package"], f"{sub}.package")
+                ver = validate_version(pair["version"], eco, f"{sub}.version")
+                if (
+                    eco != parsed["ecosystem"]
+                    or pkg != parsed["package"]
+                    or ver != parsed["version"]
+                ):
+                    raise validation_error(
+                        f"{sub} is not the request's package version"
+                    )
+                release = _find_release(release_catalog, eco, pkg, ver)
+                if release is not None and release["day"] < request_highest_day:
+                    raise validation_error(
+                        f"{sub} was already released before this request could fail"
+                    )
+                if release is not None:
+                    for yank in yanks[:request_yank_count]:
+                        if (
+                            yank["ecosystem"] == eco
+                            and yank["package"] == pkg
+                            and same_version(eco, yank["version"], release["version"])
+                        ):
+                            raise validation_error(
+                                f"{field} unknown_release record release was already yanked"
+                            )
+            else:
+                if unreleased_pairs:
+                    raise validation_error(
+                        f"{field}.unreleased_pairs must be empty for {code}"
+                    )
+            if code == "already_yanked":
+                release = _find_release(
+                    release_catalog,
+                    parsed["ecosystem"],
+                    parsed["package"],
+                    parsed["version"],
+                )
+                if release is None:
+                    raise validation_error(
+                        f"{field} already_yanked record has no released version"
+                    )
+                matched = False
+                for yank in yanks[:request_yank_count]:
+                    if (
+                        yank["ecosystem"] == parsed["ecosystem"]
+                        and yank["package"] == parsed["package"]
+                        and same_version(
+                            parsed["ecosystem"], yank["version"], release["version"]
+                        )
+                    ):
+                        matched = True
+                        break
+                if not matched:
+                    raise validation_error(
+                        f"{field} already_yanked record has no matching prior yank"
+                    )
+            _check_record_request_day(
+                parsed["day"],
+                request_highest_day,
+                code == "stale_time",
+                field,
+            )
+        return
 
     if path == "/tokens":
         if caller_key != "ops":
@@ -1671,17 +1902,20 @@ def _validate_idempotency(
     token_changes: list[dict],
     used_tokens: set[str],
     highest_day: int,
+    yanks: list[dict],
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
     idempotency = {}
     token_success_list = []
     release_success_list = []
+    yank_success_entries = []
     advisory_success_list = []
     exploited_success_list = []
     scan_success_list = []
     change_success_groups: dict[tuple, list[int]] = {}
     plan_success_days = []
+    yank_day_cache: dict[int, tuple[int, int]] = {}
 
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
@@ -1714,6 +1948,8 @@ def _validate_idempotency(
                 plans,
                 used_tokens,
                 highest_day,
+                yanks,
+                yank_day_cache,
             )
             new_scope[key] = record
             path = record["path"]
@@ -1733,6 +1969,20 @@ def _validate_idempotency(
                         parsed["package"],
                         parsed["version"],
                         parsed["day"],
+                    )
+                )
+            elif path == "/yanks" and status == 200:
+                parsed = validate_yank_body(body)
+                yank_obj = record["response_body"]["yank"]
+                yank_success_entries.append(
+                    (
+                        record["request_yank_count"],
+                        (
+                            yank_obj["ecosystem"],
+                            yank_obj["package"],
+                            yank_obj["version"],
+                            yank_obj["day"],
+                        ),
                     )
                 )
             elif path == "/advisories" and status == 201:
@@ -1788,6 +2038,25 @@ def _validate_idempotency(
         (r["ecosystem"], r["package"], r["version"], r["day"]) for r in releases
     }:
         raise validation_error("releases and idempotency success records disagree")
+    if len(yank_success_entries) != len(yanks):
+        raise validation_error("yanks and idempotency success records disagree")
+    seen_yank_indices = set()
+    for yank_index, signature in yank_success_entries:
+        if yank_index in seen_yank_indices:
+            raise validation_error("duplicate yank success records")
+        seen_yank_indices.add(yank_index)
+        if yank_index >= len(yanks):
+            raise validation_error("yank success record index exceeds yank history")
+        stored_yank = yanks[yank_index]
+        if signature != (
+            stored_yank["ecosystem"],
+            stored_yank["package"],
+            stored_yank["version"],
+            stored_yank["day"],
+        ):
+            raise validation_error("yanks and idempotency success records disagree")
+    if seen_yank_indices != set(range(len(yanks))):
+        raise validation_error("yanks and idempotency success records disagree")
     advisory_success = set(advisory_success_list)
     if len(advisory_success) != len(advisory_success_list):
         raise validation_error("duplicate advisory success records")
@@ -1907,6 +2176,7 @@ def validate_state(state: Any) -> dict:
 
     releases = _validate_releases(state["releases"], highest_day)
     release_catalog = _build_release_catalog(releases)
+    yanks = _validate_yanks(state["yanks"], release_catalog, highest_day)
     advisories = _validate_advisories(state["advisories"], highest_day)
     deployments = _validate_deployments(
         state["deployments"], teams, release_catalog, highest_day
@@ -1919,7 +2189,7 @@ def validate_state(state: Any) -> dict:
             raise validation_error("uninitialized state must have highest_day 0")
         if type(state["plans"]) is not dict or state["plans"] != {}:
             raise validation_error("uninitialized state must have empty plans")
-        if teams or deployments or releases or advisories or scans or changes:
+        if teams or deployments or releases or yanks or advisories or scans or changes:
             raise validation_error("uninitialized state must not contain teams or records")
         if type(state["used_tokens"]) is not list or state["used_tokens"] != []:
             raise validation_error("uninitialized state must have empty used_tokens")
@@ -1951,6 +2221,8 @@ def validate_state(state: Any) -> dict:
     max_recorded_day = 0
     for release in releases:
         max_recorded_day = max(max_recorded_day, release["day"])
+    for yank in yanks:
+        max_recorded_day = max(max_recorded_day, yank["day"])
     for advisory in advisories.values():
         max_recorded_day = max(max_recorded_day, advisory["published_day"])
         if advisory["exploited_day"] is not None:
@@ -1979,8 +2251,9 @@ def validate_state(state: Any) -> dict:
         token_changes,
         used_set,
         highest_day,
+        yanks,
     )
-    plan_contexts: dict[str, tuple[int, int, int, tuple[str, ...]]] = {}
+    plan_contexts: dict[str, tuple[int, int, int, int, tuple[str, ...]]] = {}
     for scope in idempotency.values():
         for record in scope.values():
             if record["path"] == "/plans" and record["status"] == 201:
@@ -1989,13 +2262,22 @@ def validate_state(state: Any) -> dict:
                     record["plan_event_seq"],
                     record["plan_release_count"],
                     record["plan_change_count"],
+                    record["request_yank_count"],
                     tuple(record["plan_exploited_advisories"]),
                 )
     _validate_plan_policies(
-        plans, plan_contexts, deployments, releases, advisories, scans, changes
+        plans,
+        plan_contexts,
+        deployments,
+        releases,
+        advisories,
+        scans,
+        changes,
+        yanks,
     )
 
     state["releases"] = releases
+    state["yanks"] = yanks
     state["advisories"] = advisories
     state["deployments"] = deployments
     state["scans"] = scans
@@ -2295,7 +2577,13 @@ class StateStore:
             collection = op["path"][0]
             if collection == "exposures":
                 self._exposure_keys_cache = None
-            if collection in ("deployments", "exposures", "advisories", "releases"):
+            if collection in (
+                "deployments",
+                "exposures",
+                "advisories",
+                "releases",
+                "yanks",
+            ):
                 self._plan_candidates_cache = None
 
     def get_plan_candidates(self, builder):

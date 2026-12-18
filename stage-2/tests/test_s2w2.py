@@ -843,6 +843,23 @@ class MaxVolumePerfTest(unittest.TestCase):
                     key=f"s-{i}",
                     body={"day": 0, "packages": scan_packages},
                 )
+            yank_count = 0
+            for pi, package in enumerate(packages):
+                ecosystem = ecosystems[pi % 4]
+                for j in range(23, 29):
+                    dispatch(
+                        "POST",
+                        "/yanks",
+                        token="feed",
+                        key=f"y-{pi}-{j}",
+                        body={
+                            "ecosystem": ecosystem,
+                            "package": package,
+                            "version": f"2.{j}.0",
+                            "day": 0,
+                        },
+                    )
+                    yank_count += 1
             dispatch(
                 "POST",
                 "/plans",
@@ -860,6 +877,7 @@ class MaxVolumePerfTest(unittest.TestCase):
                 )
             doc_bytes = store.export_bytes()
             self.assertEqual(len(store.state["exposures"]), 54000)
+            self.assertEqual(len(store.state["yanks"]), 600)
             self.assertEqual(len(store.state["plans"]), 180)
         with tempfile.TemporaryDirectory() as server_dir:
             target = Server(server_dir).start()
