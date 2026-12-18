@@ -855,6 +855,22 @@ class PlanPersistenceImportTests(W4Base):
         forge_upgrades(expected_upgrades[:2])
         forge_upgrades(list(reversed(expected_upgrades)))
 
+        def forge_context(**overrides):
+            state = copy.deepcopy(doc["state"])
+            state["plans"]["5"]["upgrades"] = []
+            state["idempotency"]["ops"]["plan-rule4"]["response_body"]["plan"]["upgrades"] = []
+            rec = state["idempotency"]["ops"]["plan-rule4"]
+            for field, value in overrides.items():
+                rec[field] = value
+            st, payload = api_call(target.port, "POST", "/_test/import",
+                                   body=recompute_checksum(state))
+            self.assert_422(st, payload)
+            self.assertEqual(self.export_raw(target), baseline)
+
+        forge_context(plan_event_seq=0, plan_release_count=0, plan_change_count=0)
+        forge_context(plan_release_count=0)
+        forge_context(plan_event_seq=0)
+
     def test_forged_plans_imports_rejected_atomically(self):
         self.build_populated()
         doc = self.export()

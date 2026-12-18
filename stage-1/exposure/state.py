@@ -254,6 +254,7 @@ def _validate_releases(raw: Any, highest_day: int) -> list[dict]:
         raise validation_error("state.releases must be a list")
     releases = []
     seen = set()
+    last_day = -1
     for index, item in enumerate(raw):
         field = f"state.releases[{index}]"
         require_object(item, ("package", "version", "day"), field=field)
@@ -262,6 +263,9 @@ def _validate_releases(raw: Any, highest_day: int) -> list[dict]:
         day = validate_day(item["day"], f"{field}.day")
         if day > highest_day:
             raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.releases days must be nondecreasing")
+        last_day = day
         pair = (package, version)
         if pair in seen:
             raise validation_error(f"duplicate release: {package} {version}")
@@ -851,6 +855,32 @@ def _validate_plan_policies(
         if change_count > len(changes):
             raise validation_error(f"plan {key} change context exceeds change history")
         day = plan["day"]
+        events_before = sum(
+            1 for scan in scans if scan["day"] < day
+        ) + sum(
+            1 for advisory in advisories.values() if advisory["published_day"] < day
+        )
+        events_through = sum(
+            1 for scan in scans if scan["day"] <= day
+        ) + sum(
+            1 for advisory in advisories.values() if advisory["published_day"] <= day
+        )
+        if not (events_before <= event_seq <= events_through):
+            raise validation_error(
+                f"plan {key} event_seq context conflicts with event day ordering"
+            )
+        releases_before = sum(1 for release in releases if release["day"] < day)
+        releases_through = sum(1 for release in releases if release["day"] <= day)
+        if not (releases_before <= release_count <= releases_through):
+            raise validation_error(
+                f"plan {key} release context conflicts with release day ordering"
+            )
+        changes_before = sum(1 for change in changes if change["day"] < day)
+        changes_through = sum(1 for change in changes if change["day"] <= day)
+        if not (changes_before <= change_count <= changes_through):
+            raise validation_error(
+                f"plan {key} change context conflicts with change day ordering"
+            )
         releases_available = releases[:release_count]
         changes_available = changes[:change_count]
         changes_by_dep: dict[str, list[dict]] = {}
