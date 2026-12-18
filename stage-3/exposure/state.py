@@ -4011,6 +4011,7 @@ class StateStore:
         self._exposure_keys_cache: list[str] | None = None
         self._plan_candidates_cache = None
         self._summary_cache: bytes | None = None
+        self._history_index = None
         os.makedirs(data_dir, exist_ok=True)
         self._load()
         self._ensure_journal()
@@ -4184,6 +4185,7 @@ class StateStore:
         self._append_journal_entry(entry)
         self.seq += 1
         self._summary_cache = None
+        self._history_index = None
         for op in tx.ops:
             if not isinstance(op, dict) or not op.get("path"):
                 continue
@@ -4224,6 +4226,14 @@ class StateStore:
         self._exposure_keys_cache = None
         self._plan_candidates_cache = None
         self._summary_cache = None
+        self._history_index = None
+
+    def get_history_index(self):
+        if self._history_index is None:
+            from .history import HistoryIndex
+
+            self._history_index = HistoryIndex(self.state)
+        return self._history_index
 
     def reset(self, body: Any) -> None:
         new_state = validate_reset_body(body)

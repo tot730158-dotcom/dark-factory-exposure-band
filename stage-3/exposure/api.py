@@ -46,6 +46,7 @@ _DEPLOYMENT_PATH = re.compile(r"^/deployments/([^/]*)$")
 _SCAN_PATH_RE_DISPATCH = re.compile(r"^/deployments/([^/]*)/scans$")
 _CHANGE_PATH_RE_DISPATCH = re.compile(r"^/deployments/([^/]*)/changes$")
 _LIMIT_RE = re.compile(r"0|[1-9][0-9]*")
+_DAY_QUERY_RE = re.compile(r"0|[1-9][0-9]*")
 
 
 def _advisory_view(advisory: dict) -> dict:
@@ -95,6 +96,27 @@ def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
         "fix_by": exposure["fix_by"],
         "exploited": advisory["exploited_day"] is not None,
         "overdue": highest_day > exposure["fix_by"],
+    }
+
+
+def _historical_exposure_view(
+    exposure: dict,
+    advisory: dict,
+    as_of: int,
+    via: list[str],
+) -> dict:
+    exploited_day = advisory["exploited_day"]
+    return {
+        "deployment_id": exposure["deployment_id"],
+        "advisory_id": exposure["advisory_id"],
+        "ecosystem": advisory["ecosystem"],
+        "package": advisory["package"],
+        "version": exposure["version"],
+        "via": list(via),
+        "opened_day": exposure["opened_day"],
+        "fix_by": exposure["fix_by"],
+        "exploited": exploited_day is not None and exploited_day <= as_of,
+        "overdue": as_of > exposure["fix_by"],
     }
 
 
@@ -656,7 +678,9 @@ def _handle_scans(
     )
 
 
-def _handle_get_deployment(store: StateStore, headers: Any, deployment_id: str):
+def _handle_get_deployment(
+    store: StateStore, headers: Any, deployment_id: str, query: str
+):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("team", "ops"))
@@ -666,7 +690,11 @@ def _handle_get_deployment(store: StateStore, headers: Any, deployment_id: str):
         raise not_found("deployment not found")
     if caller.kind == "team" and deployment["team_id"] != caller.team_id:
         raise not_found("deployment not found")
-    return 200, json_bytes({"deployment": _deployment_view(deployment)})
+    as_of = _parse_as_of_query(query, state["highest_day"])
+    if as_of is None:
+        return 200, json_bytes({"deployment": _deployment_view(deployment)})
+    record = store.get_history_index().deployment_at(deployment_id, as_of)
+    return 200, json_bytes({"deployment": record})
 
 
 def _handle_changes(
@@ -727,17 +755,60 @@ def _handle_changes(
     )
 
 
-def _parse_exposure_query(query: str):
+def _parse_as_of_value(text: str, highest_day: int) -> int:
+    if _DAY_QUERY_RE.fullmatch(text) is None:
+        raise validation_error(
+            "as_of must be an integer day from 0 to the highest accepted day"
+        )
+    try:
+        value = int(text)
+    except (ValueError, OverflowError) as exc:
+        raise validation_error(
+            "as_of must be an integer day from 0 to the highest accepted day"
+        ) from exc
+    if value > highest_day:
+        raise validation_error(
+            "as_of must be an integer day from 0 to the highest accepted day"
+        )
+    return value
+
+
+def _parse_as_of_query(query: str, highest_day: int) -> int | None:
     if query == "":
-        return None, None, 100, None
+        return None
+    try:
+        pairs = parse_qsl(
+            query, keep_blank_values=True, encoding="utf-8", errors="strict"
+        )
+    except Exception as exc:
+        raise validation_error("malformed query string") from exc
+    params: dict[str, str] = {}
+    for key, value in pairs:
+        if key != "as_of":
+            raise validation_error(f"unknown query parameter: {key}")
+        if key in params:
+            raise validation_error(f"duplicate query parameter: {key}")
+        params[key] = value
+    if "as_of" not in params:
+        return None
+    return _parse_as_of_value(params["as_of"], highest_day)
+
+
+def _parse_exposure_query(query: str, highest_day: int):
+    if query == "":
+        return None, None, 100, None, None
     try:
         pairs = parse_qsl(query, keep_blank_values=True, encoding="utf-8", errors="strict")
     except Exception as exc:
         raise validation_error("malformed query string") from exc
     params: dict[str, str] = {}
+    as_of_values: list[str] = []
     for key, value in pairs:
-        if key not in ("deployment_id", "ecosystem", "limit", "after"):
+        if key not in ("deployment_id", "ecosystem", "limit", "after", "as_of"):
             raise validation_error(f"unknown query parameter: {key}")
+        if key == "as_of":
+            as_of_values.append(value)
+            continue
         if key in params:
             raise validation_error(f"duplicate query parameter: {key}")
         params[key] = value
@@ -764,23 +835,67 @@ def _parse_exposure_query(query: str):
             validate_id(parts[0], "after deployment_id"),
             validate_id(parts[1], "after advisory_id"),
         )
-    return deployment_id, ecosystem, limit, after
+    if len(as_of_values) > 1:
+        raise validation_error("duplicate query parameter: as_of")
+    as_of = (
+        _parse_as_of_value(as_of_values[0], highest_day)
+        if as_of_values
+        else None
+    )
+    return deployment_id, ecosystem, limit, after, as_of
 
 
 def _handle_exposures(store: StateStore, headers: Any, query: str):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("team", "ops"))
-    deployment_filter, ecosystem_filter, limit, after = _parse_exposure_query(query)
+    deployment_filter, ecosystem_filter, limit, after, as_of = _parse_exposure_query(
+        query, state["highest_day"]
+    )
     if deployment_filter is not None:
         deployment = state["deployments"].get(deployment_filter)
         if deployment is None:
             raise not_found("deployment not found")
         if caller.kind == "team" and deployment["team_id"] != caller.team_id:
             raise not_found("deployment not found")
-    exposures = []
-    for key in store.sorted_exposure_keys():
-        exposure = state["exposures"][key]
+    if as_of is None:
+        exposures = []
+        for key in store.sorted_exposure_keys():
+            exposure = state["exposures"][key]
+            deployment_id = exposure["deployment_id"]
+            advisory_id = exposure["advisory_id"]
+            deployment = state["deployments"][deployment_id]
+            if caller.kind == "team" and deployment["team_id"] != caller.team_id:
+                continue
+            if deployment_filter is not None and deployment_id != deployment_filter:
+                continue
+            advisory = state["advisories"][advisory_id]
+            if ecosystem_filter is not None and advisory["ecosystem"] != ecosystem_filter:
+                continue
+            if after is not None:
+                after_dep, after_adv = after
+                if not (
+                    deployment_id > after_dep
+                    or (deployment_id == after_dep and advisory_id > after_adv)
+                ):
+                    continue
+            exposures.append(exposure)
+            if len(exposures) > limit:
+                break
+        page = exposures[:limit]
+        views = [
+            _exposure_view(
+                exposure,
+                state["advisories"][exposure["advisory_id"]],
+                state["highest_day"],
+            )
+            for exposure in page
+        ]
+        return 200, json_bytes({"exposures": views, "has_more": len(exposures) > limit})
+    snapshot = store.get_history_index().snapshot_at(as_of)
+    historical = []
+    for key in snapshot.sorted_exposure_keys():
+        exposure = snapshot.exposures[key]
         deployment_id = exposure["deployment_id"]
         advisory_id = exposure["advisory_id"]
         deployment = state["deployments"][deployment_id]
@@ -798,19 +913,22 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
                 or (deployment_id == after_dep and advisory_id > after_adv)
             ):
                 continue
-        exposures.append(exposure)
-        if len(exposures) > limit:
+        historical.append(exposure)
+        if len(historical) > limit:
             break
-    page = exposures[:limit]
-    views = [
-        _exposure_view(
-            exposure,
-            state["advisories"][exposure["advisory_id"]],
-            state["highest_day"],
+    page = historical[:limit]
+    views = []
+    for exposure in page:
+        advisory = state["advisories"][exposure["advisory_id"]]
+        via = snapshot.via(
+            exposure["deployment_id"],
+            advisory["ecosystem"],
+            advisory["package"],
         )
-        for exposure in page
-    ]
-    return 200, json_bytes({"exposures": views, "has_more": len(exposures) > limit})
+        views.append(_historical_exposure_view(exposure, advisory, as_of, via))
+    return 200, json_bytes(
+        {"exposures": views, "has_more": len(historical) > limit}
+    )
 
 
 def _plan_view(plan: dict) -> dict:
@@ -882,10 +1000,13 @@ def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes)
     )
 
 
-def _handle_summary(store: StateStore, headers: Any):
+def _handle_summary(store: StateStore, headers: Any, query: str):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("ops",))
+    as_of = _parse_as_of_query(query, state["highest_day"])
+    if as_of is not None:
+        return 200, json_bytes(store.get_history_index().summary(as_of))
     if store._summary_cache is not None:
         return 200, store._summary_cache
     day = state["highest_day"]
@@ -969,12 +1090,12 @@ def dispatch(
 
     match = _DEPLOYMENT_PATH.fullmatch(path)
     if method == "GET" and match is not None:
-        return _handle_get_deployment(store, headers, match.group(1))
+        return _handle_get_deployment(store, headers, match.group(1), query)
 
     if method == "POST" and path == "/plans":
         return _handle_plans(store, headers, path, body_bytes)
     if method == "GET" and path == "/summary":
-        return _handle_summary(store, headers)
+        return _handle_summary(store, headers, query)
     if method == "GET" and path == "/exposures":
         return _handle_exposures(store, headers, query)
 
