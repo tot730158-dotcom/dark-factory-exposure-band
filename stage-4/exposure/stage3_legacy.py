@@ -128,6 +128,15 @@ def _validate_raw_structure(raw: Any) -> None:
         for key, record in scope.items():
             if type(key) is not str or type(record) is not dict:
                 raise validation_error("state.idempotency entries must be objects")
+            for forbidden in (
+                "accept_seq",
+                "scan_event_seq",
+                "request_acceptance_count",
+            ):
+                if forbidden in record:
+                    raise validation_error(
+                        f"state.idempotency[{caller_key!r}][{key!r}] carries stage-4 acceptance context"
+                    )
     if "legacy_stage1_keys" in raw and type(raw["legacy_stage1_keys"]) is not list:
         raise validation_error("state.legacy_stage1_keys must be a list")
     for key in ("yanks", "freezes", "scans", "changes", "token_changes"):
@@ -164,6 +173,7 @@ def convert_stage3_document(doc: Any) -> dict:
     state["accept_seq"] = 0
     state["amendments"] = []
     state["withdrawals"] = []
+    state["acceptances"] = []
     for advisory in state["advisories"].values():
         advisory["published_ranges"] = _clone(advisory["ranges"])
         advisory["published_severity"] = advisory["severity"]
@@ -180,6 +190,7 @@ def convert_stage3_document(doc: Any) -> dict:
         change["accept_seq"] = 0
     for scope in state["idempotency"].values():
         for record in scope.values():
+            record["request_acceptance_count"] = 0
             record["legacy_stage3"] = True
             for optional in ("legacy_stage1", "legacy_stage2"):
                 if optional in record and record[optional] is not True:

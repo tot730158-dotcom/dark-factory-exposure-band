@@ -496,7 +496,7 @@ class Stage1TakeoverTests(unittest.TestCase):
                         {
                             k: v
                             for k, v in item.items()
-                            if k not in ("ecosystem", "via")
+                            if k not in ("ecosystem", "via", "accepted_until")
                         }
                     )
                 self.assertEqual(stripped, exposures1)

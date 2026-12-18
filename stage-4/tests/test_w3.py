@@ -270,6 +270,7 @@ class ExposureLifecycleTests(W3Base):
             self.assertEqual(set(view.keys()), {
                 "deployment_id", "advisory_id", "ecosystem", "package", "version",
                 "via", "opened_day", "fix_by", "exploited", "overdue",
+                "accepted_until",
             })
             self.assertEqual(view["deployment_id"], "d1")
             self.assertEqual(view["package"], "p")
@@ -824,6 +825,7 @@ class ExposuresQueryTests(W3Base):
         self.assertEqual(set(view.keys()), {
             "deployment_id", "advisory_id", "ecosystem", "package", "version",
             "via", "opened_day", "fix_by", "exploited", "overdue",
+            "accepted_until",
         })
         self.assertEqual(view["package"], "p")
         self.assertEqual(view["version"], "1.0.0")

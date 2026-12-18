@@ -611,6 +611,7 @@ def convert_stage1_document(doc: Any) -> dict:
                 ),
                 "request_yank_count": 0,
                 "request_freeze_count": 0,
+                "request_acceptance_count": 0,
                 "legacy_stage1": True,
             }
             new_scope[key] = new_record
@@ -672,6 +673,7 @@ def convert_stage1_document(doc: Any) -> dict:
         },
         "amendments": [],
         "withdrawals": [],
+        "acceptances": [],
         "scans": [
             {
                 "deployment_id": item["deployment_id"],

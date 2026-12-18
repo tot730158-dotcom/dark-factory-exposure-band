@@ -19,6 +19,7 @@ class HistorySnapshot:
         "values",
         "advisory_severity",
         "advisory_exploited",
+        "accepted_until",
         "release_catalog",
         "_via_cache",
         "_sorted_keys",
@@ -34,6 +35,7 @@ class HistorySnapshot:
         values: dict[str, tuple[int, tuple[int, ...]]],
         advisory_severity: dict[str, int],
         advisory_exploited: dict[str, int | None],
+        accepted_until: dict[str, int | None],
         release_catalog: dict,
     ) -> None:
         self.day = day
@@ -43,6 +45,7 @@ class HistorySnapshot:
         self.values = values
         self.advisory_severity = advisory_severity
         self.advisory_exploited = advisory_exploited
+        self.accepted_until = accepted_until
         self.release_catalog = release_catalog
         self._via_cache: dict[str, DeploymentRequirementGraph] = {}
         self._sorted_keys: list[str] | None = None
@@ -87,6 +90,7 @@ class HistoryIndex:
         self.releases = state["releases"]
         self.amendments = state.get("amendments", [])
         self.withdrawals = state.get("withdrawals", [])
+        self.acceptances = state.get("acceptances", [])
         self.release_catalog = build_release_catalog(self.releases)
 
         first_previous: dict[str, tuple[int, tuple[int, ...]]] = {}
@@ -174,6 +178,27 @@ class HistoryIndex:
             )
         return values
 
+    def _accepted_until_map(
+        self, exposures: dict[str, dict], acceptances: list[dict], read_day: int
+    ) -> dict[str, int | None]:
+        best_by_pair: dict[tuple[str, str], int] = {}
+        for acceptance in acceptances:
+            if acceptance["from"] <= read_day <= acceptance["until"]:
+                pair = (
+                    acceptance["deployment_id"],
+                    acceptance["advisory_id"],
+                )
+                current = best_by_pair.get(pair)
+                if current is None or acceptance["until"] > current:
+                    best_by_pair[pair] = acceptance["until"]
+        return {
+            key: best_by_pair.get(
+                (exposure["deployment_id"], exposure["advisory_id"])
+            )
+            for key, exposure in exposures.items()
+        }
+
+
     def snapshot_at(self, day: int) -> HistorySnapshot:
         cached = self._snapshots.get(day)
         if cached is not None:
@@ -211,6 +236,9 @@ class HistoryIndex:
                 advisory_id: advisory["exploited_day"]
                 for advisory_id, advisory in self.advisories.items()
             },
+            self._accepted_until_map(
+                exposures, self.acceptances, day
+            ),
             self.release_catalog,
         )
         self._snapshots[day] = snapshot
@@ -266,6 +294,11 @@ class HistoryIndex:
             for change in self.changes
             if included(change.get("accept_seq", 0))
         ]
+        filtered_acceptances = [
+            acceptance
+            for acceptance in self.acceptances
+            if included(acceptance.get("accept_seq", 0))
+        ]
         engine = ExposureEngine(
             self.deployments,
             filtered_advisories,
@@ -303,6 +336,9 @@ class HistoryIndex:
             self._all_values_at(as_of, filtered_changes),
             advisory_severity,
             advisory_exploited,
+            self._accepted_until_map(
+                exposures, filtered_acceptances, as_of
+            ),
             self.release_catalog,
         )
         self._known_snapshots[cache_key] = snapshot
@@ -340,10 +376,11 @@ class HistoryIndex:
             risk = 0
             advisories = self.advisories
             values = snapshot.values
-            for exposure in snapshot.exposures.values():
+            for exposure_key, exposure in snapshot.exposures.items():
                 advisory_id = exposure["advisory_id"]
                 advisory = advisories[advisory_id]
-                is_overdue = day > exposure["fix_by"]
+                accepted_until = snapshot.accepted_until.get(exposure_key)
+                is_overdue = accepted_until is None and day > exposure["fix_by"]
                 exploited_day = snapshot.advisory_exploited.get(
                     advisory_id, advisory["exploited_day"]
                 )
@@ -352,6 +389,8 @@ class HistoryIndex:
                     overdue += 1
                 if is_exploited:
                     exploited_open += 1
+                if accepted_until is not None:
+                    continue
                 severity = snapshot.advisory_severity.get(
                     advisory_id, advisory.get("severity", 0)
                 )

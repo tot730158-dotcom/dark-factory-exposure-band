@@ -839,6 +839,7 @@ class ValidationAndPersistenceTests(Base):
         old_state.pop("accept_seq")
         old_state.pop("amendments")
         old_state.pop("withdrawals")
+        old_state.pop("acceptances")
         for advisory in old_state["advisories"].values():
             advisory.pop("published_ranges")
             advisory.pop("published_severity")
@@ -856,6 +857,7 @@ class ValidationAndPersistenceTests(Base):
                 record.pop("legacy_stage3", None)
                 record.pop("accept_seq", None)
                 record.pop("scan_event_seq", None)
+                record.pop("request_acceptance_count", None)
                 if record["path"] == "/advisories" and record["status"] == 201:
                     record["response_body"]["advisory"].pop("amended_day")
                     record["response_body"]["advisory"].pop("withdrawn_day")

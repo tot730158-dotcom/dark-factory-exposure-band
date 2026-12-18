@@ -510,6 +510,7 @@ def convert_stage2_document(doc: Any) -> dict:
                 ),
                 "request_yank_count": record["request_yank_count"],
                 "request_freeze_count": record["request_freeze_count"],
+                "request_acceptance_count": 0,
                 "legacy_stage2": True,
             }
             if "legacy_stage1" in record:
@@ -573,6 +574,7 @@ def convert_stage2_document(doc: Any) -> dict:
         },
         "amendments": [],
         "withdrawals": [],
+        "acceptances": [],
         "scans": [
             {**item, "accept_seq": 0} for item in _clone(raw["scans"])
         ],

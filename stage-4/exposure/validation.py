@@ -318,6 +318,22 @@ def validate_yank_body(body: Any) -> dict:
     }
 
 
+def validate_acceptance_body(body: Any) -> dict:
+    require_object(body, ("deployment_id", "advisory_id", "until", "day"))
+    deployment_id = validate_id(body["deployment_id"], "deployment_id")
+    advisory_id = validate_id(body["advisory_id"], "advisory_id")
+    day = validate_day(body["day"], "day")
+    until = validate_day(body["until"], "until")
+    if until < day:
+        raise validation_error("until must be at least day")
+    return {
+        "deployment_id": deployment_id,
+        "advisory_id": advisory_id,
+        "until": until,
+        "day": day,
+    }
+
+
 def validate_plan_body(body: Any) -> dict:
     require_object(body, ("day", "slots"))
     day = validate_day(body["day"], "day")

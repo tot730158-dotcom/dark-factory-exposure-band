@@ -339,6 +339,7 @@ class ViaApiTests(BaseTests):
                 "fix_by",
                 "exploited",
                 "overdue",
+                "accepted_until",
             },
         )
         # Deployment records remain unchanged (no via there).

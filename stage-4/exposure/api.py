@@ -21,6 +21,7 @@ from .state import StateStore
 from .timeline import ExposureEngine
 from .validation import (
     fix_by_offset,
+    validate_acceptance_body,
     validate_advisory_body,
     validate_amendment_body,
     validate_change_body,
@@ -97,7 +98,12 @@ def _next_event_seq(state: dict) -> int:
     return max_seq + 1
 
 
-def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
+def _exposure_view(
+    exposure: dict,
+    advisory: dict,
+    highest_day: int,
+    accepted_until: int | None,
+) -> dict:
     return {
         "deployment_id": exposure["deployment_id"],
         "advisory_id": exposure["advisory_id"],
@@ -108,7 +114,8 @@ def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
         "opened_day": exposure["opened_day"],
         "fix_by": exposure["fix_by"],
         "exploited": advisory["exploited_day"] is not None,
-        "overdue": highest_day > exposure["fix_by"],
+        "overdue": accepted_until is None and highest_day > exposure["fix_by"],
+        "accepted_until": accepted_until,
     }
 
 
@@ -118,6 +125,7 @@ def _historical_exposure_view(
     as_of: int,
     via: list[str],
     exploited_day: int | None,
+    accepted_until: int | None,
 ) -> dict:
     return {
         "deployment_id": exposure["deployment_id"],
@@ -129,8 +137,20 @@ def _historical_exposure_view(
         "opened_day": exposure["opened_day"],
         "fix_by": exposure["fix_by"],
         "exploited": exploited_day is not None and exploited_day <= as_of,
-        "overdue": as_of > exposure["fix_by"],
+        "overdue": accepted_until is None and as_of > exposure["fix_by"],
+        "accepted_until": accepted_until,
     }
+
+
+def _acceptance_until_map(acceptances: list[dict], read_day: int) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for acceptance in acceptances:
+        if acceptance["from"] <= read_day <= acceptance["until"]:
+            key = f"{acceptance['deployment_id']}/{acceptance['advisory_id']}"
+            current = result.get(key)
+            if current is None or acceptance["until"] > current:
+                result[key] = acceptance["until"]
+    return result
 
 
 def _store_refusal(
@@ -162,6 +182,7 @@ def _store_refusal(
             "plan_exploited_advisories": [],
             "request_yank_count": len(store.state["yanks"]),
             "request_freeze_count": len(store.state["freezes"]),
+            "request_acceptance_count": len(store.state["acceptances"]),
         },
     )
     store.commit(tx)
@@ -215,6 +236,7 @@ def _run_idempotent(
         )
     request_yank_count = len(state["yanks"])
     request_freeze_count = len(state["freezes"])
+    request_acceptance_count = len(state["acceptances"])
     accept_seq = state["accept_seq"] + 1
     tx = store.begin()
     tx.next_accept_seq = accept_seq
@@ -252,6 +274,7 @@ def _run_idempotent(
         "plan_exploited_advisories": [],
         "request_yank_count": request_yank_count,
         "request_freeze_count": request_freeze_count,
+        "request_acceptance_count": request_acceptance_count,
         "accept_seq": accept_seq,
     }
     if _SCAN_PATH_RE_DISPATCH.fullmatch(path) is not None and status == 200:
@@ -707,6 +730,57 @@ def _handle_withdrawal(
         allowed=("feed",),
         validate_body=validate_withdrawal_body,
         path_check=path_check,
+        state_action=state_action,
+    )
+
+
+def _handle_acceptances(
+    store: StateStore, headers: Any, path: str, body_bytes: bytes
+):
+    state = store.state
+
+    def state_action(caller, parsed, context, tx):
+        deployment_id = parsed["deployment_id"]
+        advisory_id = parsed["advisory_id"]
+        deployment = state["deployments"].get(deployment_id)
+        if deployment is None or (
+            caller.kind == "team" and deployment["team_id"] != caller.team_id
+        ):
+            raise not_found("deployment not found")
+        key = f"{deployment_id}/{advisory_id}"
+        if key not in state["exposures"]:
+            raise conflict(
+                "not_exposed",
+                "deployment has no open exposure to advisory",
+            )
+        day = parsed["day"]
+        until = parsed["until"]
+        record = {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "from": day,
+            "until": until,
+            "accept_seq": tx.next_accept_seq,
+        }
+        tx.append(["acceptances"], record)
+        tx.accept_day(day, 201)
+        response = {
+            "acceptance": {
+                "deployment_id": deployment_id,
+                "advisory_id": advisory_id,
+                "from": day,
+                "until": until,
+            }
+        }
+        return 201, response
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("team", "ops"),
+        validate_body=validate_acceptance_body,
         state_action=state_action,
     )
 
@@ -1235,11 +1309,17 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
             if len(exposures) > limit:
                 break
         page = exposures[:limit]
+        accepted_map = _acceptance_until_map(
+            state["acceptances"], state["highest_day"]
+        )
         views = [
             _exposure_view(
                 exposure,
                 state["advisories"][exposure["advisory_id"]],
                 state["highest_day"],
+                accepted_map.get(
+                    f"{exposure['deployment_id']}/{exposure['advisory_id']}"
+                ),
             )
             for exposure in page
         ]
@@ -1282,6 +1362,7 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
             advisory["ecosystem"],
             advisory["package"],
         )
+        exposure_key = f"{exposure['deployment_id']}/{exposure['advisory_id']}"
         views.append(
             _historical_exposure_view(
                 exposure,
@@ -1289,6 +1370,7 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
                 as_of,
                 via,
                 snapshot.advisory_exploited[advisory["advisory_id"]],
+                snapshot.accepted_until.get(exposure_key),
             )
         )
     return 200, json_bytes(
@@ -1309,9 +1391,21 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
         return []
     state = store.state
 
+    accepted_pairs = {
+        (acceptance["deployment_id"], acceptance["advisory_id"])
+        for acceptance in state["acceptances"]
+        if acceptance["from"] <= day <= acceptance["until"]
+    }
+
     def build_index():
         exposures = [
-            state["exposures"][key] for key in store.sorted_exposure_keys()
+            state["exposures"][key]
+            for key in store.sorted_exposure_keys()
+            if (
+                state["exposures"][key]["deployment_id"],
+                state["exposures"][key]["advisory_id"],
+            )
+            not in accepted_pairs
         ]
         deployment_packages = {
             deployment_id: deployment["packages"]
@@ -1385,14 +1479,18 @@ def _handle_summary(store: StateStore, headers: Any, query: str):
     overdue = 0
     exploited_open = 0
     risk = 0
-    for exposure in exposures.values():
+    accepted_map = _acceptance_until_map(state["acceptances"], day)
+    for exposure_key, exposure in exposures.items():
         advisory = advisories[exposure["advisory_id"]]
-        is_overdue = day > exposure["fix_by"]
+        accepted_until = accepted_map.get(exposure_key)
+        is_overdue = accepted_until is None and day > exposure["fix_by"]
         is_exploited = advisory["exploited_day"] is not None
         if is_overdue:
             overdue += 1
         if is_exploited:
             exploited_open += 1
+        if accepted_until is not None:
+            continue
         weight = deployments[exposure["deployment_id"]]["criticality"] * advisory["severity"]
         if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day:
             weight *= 10
@@ -1440,6 +1538,8 @@ def dispatch(
         return _handle_yanks(store, headers, path, body_bytes)
     if method == "POST" and path == "/freezes":
         return _handle_freezes(store, headers, path, body_bytes)
+    if method == "POST" and path == "/acceptances":
+        return _handle_acceptances(store, headers, path, body_bytes)
 
     match = _ADVISORY_EXPLOITED_PATH.fullmatch(path)
     if method == "POST" and match is not None:

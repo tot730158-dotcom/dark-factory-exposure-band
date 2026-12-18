@@ -36,6 +36,7 @@ from .validation import (
     fix_by_offset,
     is_int,
     require_object,
+    validate_acceptance_body,
     validate_advisory_body,
     validate_amendment_body,
     validate_change_body,
@@ -84,6 +85,7 @@ STATE_KEYS = (
     "advisories",
     "amendments",
     "withdrawals",
+    "acceptances",
     "scans",
     "changes",
     "token_changes",
@@ -129,6 +131,7 @@ _AMENDMENT_KEYS = (
     "accept_seq",
 )
 _WITHDRAWAL_KEYS = ("advisory_id", "day", "event_seq", "accept_seq")
+_ACCEPTANCE_KEYS = ("deployment_id", "advisory_id", "from", "until", "accept_seq")
 _SCAN_KEYS = (
     "deployment_id",
     "day",
@@ -171,6 +174,7 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "plan_exploited_advisories",
     "request_yank_count",
     "request_freeze_count",
+    "request_acceptance_count",
 )
 _IDEMPOTENCY_OPTIONAL_KEYS = (
     "legacy_stage1",
@@ -215,6 +219,17 @@ def _freeze_day_bounds(freezes: list[dict], day: int) -> tuple[int, int]:
     return _record_day_bounds(freezes, day)
 
 
+def _acceptance_day_bounds(acceptances: list[dict], day: int) -> tuple[int, int]:
+    before = 0
+    through = 0
+    for record in acceptances:
+        if record["from"] < day:
+            before += 1
+        if record["from"] <= day:
+            through += 1
+    return before, through
+
+
 def _check_record_request_day(
     request_day: int,
     request_highest_day: int,
@@ -256,6 +271,7 @@ def empty_state() -> dict:
         "advisories": {},
         "amendments": [],
         "withdrawals": [],
+        "acceptances": [],
         "scans": [],
         "changes": [],
         "token_changes": [],
@@ -365,6 +381,7 @@ def validate_reset_body(body: Any) -> dict:
         "advisories": {},
         "amendments": [],
         "withdrawals": [],
+        "acceptances": [],
         "scans": [],
         "changes": [],
         "token_changes": [],
@@ -1047,6 +1064,59 @@ def _validate_changes(
     return changes
 
 
+def _validate_acceptances(
+    raw: Any,
+    deployments: dict[str, dict],
+    advisories: dict[str, dict],
+    highest_day: int,
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.acceptances must be a list")
+    acceptances = []
+    last_from = -1
+    seen_sequences = set()
+    for index, item in enumerate(raw):
+        field = f"state.acceptances[{index}]"
+        require_object(item, _ACCEPTANCE_KEYS, field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(
+                f"{field}.deployment_id references unknown deployment"
+            )
+        advisory_id = validate_id(item["advisory_id"], f"{field}.advisory_id")
+        if advisory_id not in advisories:
+            raise validation_error(f"{field}.advisory_id references unknown advisory")
+        from_day = validate_day(item["from"], f"{field}.from")
+        if from_day > highest_day:
+            raise validation_error(f"{field}.from exceeds highest_day")
+        until_day = validate_day(item["until"], f"{field}.until")
+        if until_day < from_day:
+            raise validation_error(f"{field}.until precedes from")
+        if from_day < last_from:
+            raise validation_error("state.acceptances days must be nondecreasing")
+        last_from = from_day
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq", allow_zero=False
+        )
+        if accept_seq in seen_sequences:
+            raise validation_error("acceptance accept_seq values must be unique")
+        if acceptances and accept_seq <= acceptances[-1]["accept_seq"]:
+            raise validation_error(
+                "state.acceptances accept_seq values must be strictly increasing"
+            )
+        seen_sequences.add(accept_seq)
+        acceptances.append(
+            {
+                "deployment_id": deployment_id,
+                "advisory_id": advisory_id,
+                "from": from_day,
+                "until": until_day,
+                "accept_seq": accept_seq,
+            }
+        )
+    return acceptances
+
+
 def _parse_ranges(ranges: list[dict], ecosystem: str) -> tuple:
     parsed = []
     for rng in ranges:
@@ -1393,13 +1463,16 @@ def _validate_plans(
 
 def _validate_plan_policies(
     plans: dict[str, dict],
-    contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]],
+    contexts: dict[
+        str, tuple[int, int, int, int, int, int, tuple[str, ...]]
+    ],
     deployments: dict[str, dict],
     releases: list[dict],
     advisories: dict[str, dict],
     scans: list[dict],
     amendments: list[dict],
     withdrawals: list[dict],
+    acceptances: list[dict],
     changes: list[dict],
     yanks: list[dict],
     freezes: list[dict],
@@ -1473,6 +1546,7 @@ def _validate_plan_policies(
             change_count,
             yank_count,
             freeze_count,
+            acceptance_count,
             exploited_context,
         ) = context
         if event_seq > max_event_seq:
@@ -1485,6 +1559,10 @@ def _validate_plan_policies(
             raise validation_error(f"plan {key} yank context exceeds yank history")
         if freeze_count > len(freezes):
             raise validation_error(f"plan {key} freeze context exceeds freeze history")
+        if acceptance_count > len(acceptances):
+            raise validation_error(
+                f"plan {key} acceptance context exceeds acceptance history"
+            )
         day = plan["day"]
         for advisory in advisories.values():
             if advisory["published_day"] < day and advisory["event_seq"] > event_seq:
@@ -1542,6 +1620,16 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} freeze context conflicts with freeze day ordering"
             )
+        acceptances_before = sum(
+            1 for acceptance in acceptances if acceptance["from"] < day
+        )
+        acceptances_through = sum(
+            1 for acceptance in acceptances if acceptance["from"] <= day
+        )
+        if not (acceptances_before <= acceptance_count <= acceptances_through):
+            raise validation_error(
+                f"plan {key} acceptance context conflicts with acceptance day ordering"
+            )
         frozen_at_acceptance = {
             freeze["deployment_id"]
             for freeze in freezes[:freeze_count]
@@ -1596,11 +1684,18 @@ def _validate_plan_policies(
                     f"plan {key} upgrades do not match deterministic policy and rule 4"
                 )
             continue
+        accepted_at_plan = {
+            (acceptance["deployment_id"], acceptance["advisory_id"])
+            for acceptance in acceptances[:acceptance_count]
+            if acceptance["from"] <= day <= acceptance["until"]
+        }
         cache_key = (
             event_seq,
             release_count,
             change_count,
             yank_count,
+            acceptance_count,
+            tuple(sorted(accepted_at_plan)),
             tuple(sorted(exploited_set)),
         )
         prepared = selector_cache.get(cache_key)
@@ -1662,8 +1757,14 @@ def _validate_plan_policies(
             advisories_at_plan = _advisory_snapshot_at(
                 advisories, amendments, withdrawals, event_seq
             )
+            plan_exposures = [
+                exposure
+                for exposure in exposures_at_plan.values()
+                if (exposure["deployment_id"], exposure["advisory_id"])
+                not in accepted_at_plan
+            ]
             selector = Stage3PlanSelector(
-                list(exposures_at_plan.values()),
+                plan_exposures,
                 packages_by_dep,
                 deployment_values,
                 advisories_at_plan,
@@ -1823,6 +1924,7 @@ _ERROR_MESSAGES = {
     "already_yanked": "release is already yanked",
     "withdrawn": "advisory is withdrawn",
     "before_publication": "since is earlier than the advisory's published_day",
+    "not_exposed": "deployment has no open exposure to advisory",
 }
 
 
@@ -2761,6 +2863,7 @@ def _record_is_success(path: str, status: int) -> bool:
         or (path == "/plans" and status == 201)
         or (path == "/yanks" and status == 200)
         or (path == "/freezes" and status == 201)
+        or (path == "/acceptances" and status == 201)
     )
 
 
@@ -2816,6 +2919,8 @@ def _validate_idempotency_record(
     scans: list[dict],
     amendments: list[dict],
     withdrawals: list[dict],
+    acceptances: list[dict],
+    acceptance_day_cache: dict,
     changes: list[dict],
     plans: dict[str, dict],
     used_tokens: set[str],
@@ -2890,6 +2995,29 @@ def _validate_idempotency_record(
     if not (freezes_before <= request_freeze_count <= freezes_through):
         raise validation_error(
             f"{field}.request_freeze_count conflicts with freeze day ordering"
+        )
+    request_acceptance_count = validate_day(
+        record["request_acceptance_count"],
+        f"{field}.request_acceptance_count",
+    )
+    if request_acceptance_count > len(acceptances):
+        raise validation_error(
+            f"{field}.request_acceptance_count exceeds acceptance history"
+        )
+    acceptance_bounds = acceptance_day_cache.get(request_highest_day)
+    if acceptance_bounds is None:
+        acceptance_bounds = _acceptance_day_bounds(
+            acceptances, request_highest_day
+        )
+        acceptance_day_cache[request_highest_day] = acceptance_bounds
+    acceptances_before, acceptances_through = acceptance_bounds
+    if not (
+        acceptances_before
+        <= request_acceptance_count
+        <= acceptances_through
+    ):
+        raise validation_error(
+            f"{field}.request_acceptance_count conflicts with acceptance day ordering"
         )
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
@@ -2992,6 +3120,7 @@ def _validate_idempotency_record(
     if legacy_shape and (
         _ADVISORY_AMENDMENTS_PATH_RE.fullmatch(path) is not None
         or _ADVISORY_WITHDRAWAL_PATH_RE.fullmatch(path) is not None
+        or path == "/acceptances"
     ):
         raise validation_error(
             f"{field} legacy record cannot use a stage-4 endpoint"
@@ -3000,9 +3129,9 @@ def _validate_idempotency_record(
     if "legacy_stage1" in record:
         if record["legacy_stage1"] is not True:
             raise validation_error(f"{field}.legacy_stage1 must be true when present")
-        if request_yank_count or request_freeze_count:
+        if request_yank_count or request_freeze_count or request_acceptance_count:
             raise validation_error(
-                f"{field} legacy record must have zero yank and freeze context"
+                f"{field} legacy record must have zero yank, freeze and acceptance context"
             )
         if request_highest_day != 0:
             legacy_effective = legacy_success_day_counts.get(request_highest_day, 0)
@@ -3609,6 +3738,130 @@ def _validate_idempotency_record(
             raise validation_error(f"{field}.unreleased_pairs must be empty for withdrawal")
         return
 
+    if path == "/acceptances":
+        if caller_key == "ops":
+            pass
+        elif caller_key.startswith("team:"):
+            pass
+        else:
+            raise validation_error(
+                f"{field}.path /acceptances is only reachable by ops or team"
+            )
+        parsed = validate_acceptance_body(request_body)
+        if status not in (201, 404, 409):
+            raise validation_error(f"{field}.status is invalid for /acceptances")
+        if unreleased_pairs:
+            raise validation_error(
+                f"{field}.unreleased_pairs must be empty for /acceptances"
+            )
+        dep_id = parsed["deployment_id"]
+        adv_id = parsed["advisory_id"]
+        if status == 201:
+            require_object(
+                response_body, ("acceptance",), field=f"{field}.response_body"
+            )
+            acceptance_obj = response_body["acceptance"]
+            require_object(
+                acceptance_obj,
+                ("deployment_id", "advisory_id", "from", "until"),
+                field=f"{field}.response_body.acceptance",
+            )
+            if (
+                validate_id(
+                    acceptance_obj["deployment_id"],
+                    f"{field}.response_body.acceptance.deployment_id",
+                )
+                != dep_id
+                or validate_id(
+                    acceptance_obj["advisory_id"],
+                    f"{field}.response_body.acceptance.advisory_id",
+                )
+                != adv_id
+                or validate_day(
+                    acceptance_obj["from"],
+                    f"{field}.response_body.acceptance.from",
+                )
+                != parsed["day"]
+                or validate_day(
+                    acceptance_obj["until"],
+                    f"{field}.response_body.acceptance.until",
+                )
+                != parsed["until"]
+            ):
+                raise validation_error(
+                    f"{field} acceptance response does not match request"
+                )
+            if dep_id not in deployments:
+                raise validation_error(
+                    f"{field} acceptance success record has unknown deployment"
+                )
+            if adv_id not in advisories:
+                raise validation_error(
+                    f"{field} acceptance success record has unknown advisory"
+                )
+            if caller_key.startswith("team:"):
+                team_id = caller_key[len("team:"):]
+                if deployments[dep_id]["team_id"] != team_id:
+                    raise validation_error(
+                        f"{field} team acceptance targets another team's deployment"
+                    )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        elif status == 404:
+            code = _validate_error_response(
+                response_body, f"{field}.response_body", path
+            )
+            if code != "not_found":
+                raise validation_error(
+                    f"{field} 404 /acceptances response code must be not_found"
+                )
+            if caller_key == "ops":
+                if dep_id in deployments:
+                    raise validation_error(
+                        f"{field} 404 /acceptances record targets an existing deployment"
+                    )
+            else:
+                team_id = caller_key[len("team:"):]
+                if (
+                    dep_id in deployments
+                    and deployments[dep_id]["team_id"] == team_id
+                ):
+                    raise validation_error(
+                        f"{field} 404 /acceptances record targets the team's own deployment"
+                    )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(
+                response_body, f"{field}.response_body", path
+            )
+            if code not in ("stale_time", "not_exposed"):
+                raise validation_error(
+                    f"{field} 409 /acceptances response code is invalid"
+                )
+            if code == "stale_time":
+                if not (parsed["day"] < highest_day):
+                    raise validation_error(
+                        f"{field} stale_time refusal day is not below highest_day"
+                    )
+                _check_record_request_day(
+                    parsed["day"], request_highest_day, True, field
+                )
+            else:
+                dep_obj = deployments.get(dep_id)
+                if dep_obj is None:
+                    raise validation_error(
+                        f"{field} not_exposed record has unknown deployment"
+                    )
+                if caller_key.startswith("team:"):
+                    team_id = caller_key[len("team:"):]
+                    if dep_obj["team_id"] != team_id:
+                        raise validation_error(
+                            f"{field} team not_exposed record targets another team's deployment"
+                        )
+                _check_record_request_day(
+                    parsed["day"], request_highest_day, False, field
+                )
+        return
+
     if scan_match:
         if caller_key != "scanner":
             raise validation_error(f"{field}.path scans is only reachable by scanner")
@@ -4098,6 +4351,7 @@ def _validate_idempotency(
     scans: list[dict],
     amendments: list[dict],
     withdrawals: list[dict],
+    acceptances: list[dict],
     changes: list[dict],
     plans: dict[str, dict],
     token_changes: list[dict],
@@ -4119,6 +4373,7 @@ def _validate_idempotency(
     exploited_success_list = []
     amendment_success_list = []
     withdrawal_success_list = []
+    acceptance_success_list = []
     scan_success_list = []
     scan_accept_by_event_seq: dict[int, int] = {}
     advisory_pub_accept: dict[str, int] = {}
@@ -4128,6 +4383,7 @@ def _validate_idempotency(
     plan_success_days = []
     yank_day_cache: dict[int, tuple[int, int]] = {}
     freeze_day_cache: dict[int, tuple[int, int]] = {}
+    acceptance_day_cache: dict[int, tuple[int, int]] = {}
     legacy_success_day_counts: dict[int, int] = {}
     success_contexts_by_day: dict[int, list[int]] = {}
     for scope in raw.values():
@@ -4230,6 +4486,8 @@ def _validate_idempotency(
                 scans,
                 amendments,
                 withdrawals,
+                acceptances,
+                acceptance_day_cache,
                 changes,
                 plans,
                 used_tokens,
@@ -4347,6 +4605,18 @@ def _validate_idempotency(
                     (
                         match.group(1),
                         parsed_withdrawal["day"],
+                        record["accept_seq"],
+                    )
+                )
+            elif path == "/acceptances" and status == 201:
+                parsed_acceptance = validate_acceptance_body(body)
+                acceptance_obj = record["response_body"]["acceptance"]
+                acceptance_success_list.append(
+                    (
+                        acceptance_obj["deployment_id"],
+                        acceptance_obj["advisory_id"],
+                        acceptance_obj["from"],
+                        acceptance_obj["until"],
                         record["accept_seq"],
                     )
                 )
@@ -4489,6 +4759,68 @@ def _validate_idempotency(
         advisory_id for advisory_id, adv in advisories.items() if adv["exploited_day"] is not None
     }:
         raise validation_error("exploited advisories and idempotency success records disagree")
+    acceptance_history_signatures = sorted(
+        (
+            acceptance["deployment_id"],
+            acceptance["advisory_id"],
+            acceptance["from"],
+            acceptance["until"],
+            acceptance["accept_seq"],
+        )
+        for acceptance in acceptances
+    )
+    if sorted(acceptance_success_list) != acceptance_history_signatures:
+        raise validation_error(
+            "acceptances and idempotency success records disagree"
+        )
+    if acceptances:
+        exposure_event_pairs = []
+        for scan in scans:
+            exposure_event_pairs.append(
+                (scan["event_seq"], scan["accept_seq"])
+            )
+        for advisory in advisories.values():
+            exposure_event_pairs.append(
+                (advisory["event_seq"], advisory["accept_seq"])
+            )
+        for amendment in amendments:
+            exposure_event_pairs.append(
+                (amendment["event_seq"], amendment["accept_seq"])
+            )
+        for withdrawal in withdrawals:
+            exposure_event_pairs.append(
+                (withdrawal["event_seq"], withdrawal["accept_seq"])
+            )
+        exposure_event_pairs.sort()
+        acceptance_exposure_cache: dict[int, dict] = {}
+        event_index = 0
+        cutoff_event_seq = 0
+        for acceptance in acceptances:
+            accept_position = acceptance["accept_seq"]
+            while (
+                event_index < len(exposure_event_pairs)
+                and exposure_event_pairs[event_index][1] < accept_position
+            ):
+                cutoff_event_seq = exposure_event_pairs[event_index][0]
+                event_index += 1
+            exposures_at = acceptance_exposure_cache.get(cutoff_event_seq)
+            if exposures_at is None:
+                exposures_at = _simulate_open_exposures(
+                    deployments,
+                    advisories,
+                    scans,
+                    releases,
+                    amendments,
+                    withdrawals,
+                    max_event_seq=cutoff_event_seq,
+                    compute_via=False,
+                )
+                acceptance_exposure_cache[cutoff_event_seq] = exposures_at
+            key = f"{acceptance['deployment_id']}/{acceptance['advisory_id']}"
+            if key not in exposures_at:
+                raise validation_error(
+                    "acceptance does not reference an exposure open at its acceptance moment"
+                )
     amendment_history_signatures = sorted(
         (
             amendment["advisory_id"],
@@ -4734,6 +5066,9 @@ def validate_state(state: Any) -> dict:
     freezes = _validate_freezes(state["freezes"], deployments, highest_day)
     scans = _validate_scans(state["scans"], deployments, release_catalog, highest_day)
     changes = _validate_changes(state["changes"], deployments, highest_day)
+    acceptances = _validate_acceptances(
+        state["acceptances"], deployments, advisories, highest_day
+    )
 
     if not initialized:
         if highest_day != 0:
@@ -4751,6 +5086,7 @@ def validate_state(state: Any) -> dict:
             or advisories
             or amendments
             or withdrawals
+            or acceptances
             or scans
             or changes
         ):
@@ -4812,6 +5148,8 @@ def validate_state(state: Any) -> dict:
         max_recorded_day = max(max_recorded_day, amendment["day"])
     for withdrawal in withdrawals:
         max_recorded_day = max(max_recorded_day, withdrawal["day"])
+    for acceptance in acceptances:
+        max_recorded_day = max(max_recorded_day, acceptance["from"])
     for change in token_changes:
         max_recorded_day = max(max_recorded_day, change["day"])
     for scan in scans:
@@ -4838,6 +5176,8 @@ def validate_state(state: Any) -> dict:
         add_success_day(amendment["day"])
     for withdrawal in withdrawals:
         add_success_day(withdrawal["day"])
+    for acceptance in acceptances:
+        add_success_day(acceptance["from"])
     for scan in scans:
         add_success_day(scan["day"])
     for change in changes:
@@ -4860,6 +5200,7 @@ def validate_state(state: Any) -> dict:
         scans,
         amendments,
         withdrawals,
+        acceptances,
         changes,
         plans,
         token_changes,
@@ -4956,7 +5297,9 @@ def validate_state(state: Any) -> dict:
             "legacy stage-2 records require state.as_of_floor"
         )
 
-    plan_contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]] = {}
+    plan_contexts: dict[
+        str, tuple[int, int, int, int, int, int, tuple[str, ...]]
+    ] = {}
     for scope in idempotency.values():
         for record in scope.values():
             if record["path"] == "/plans" and record["status"] == 201:
@@ -4967,6 +5310,7 @@ def validate_state(state: Any) -> dict:
                     record["plan_change_count"],
                     record["request_yank_count"],
                     record["request_freeze_count"],
+                    record["request_acceptance_count"],
                     tuple(record["plan_exploited_advisories"]),
                 )
     _validate_plan_policies(
@@ -4978,6 +5322,7 @@ def validate_state(state: Any) -> dict:
         scans,
         amendments,
         withdrawals,
+        acceptances,
         changes,
         yanks,
         freezes,
@@ -4990,6 +5335,7 @@ def validate_state(state: Any) -> dict:
     state["advisories"] = advisories
     state["amendments"] = amendments
     state["withdrawals"] = withdrawals
+    state["acceptances"] = acceptances
     state["deployments"] = deployments
     state["scans"] = scans
     state["changes"] = changes
@@ -5308,6 +5654,7 @@ class StateStore:
                 "releases",
                 "yanks",
                 "freezes",
+                "acceptances",
             ):
                 self._plan_candidates_cache = None
             if collection in (
@@ -5315,6 +5662,7 @@ class StateStore:
                 "exposures",
                 "advisories",
                 "highest_day",
+                "acceptances",
             ):
                 summary_dirty = True
             if collection in (
@@ -5325,6 +5673,7 @@ class StateStore:
                 "changes",
                 "releases",
                 "accept_seq",
+                "acceptances",
             ):
                 history_dirty = True
         if summary_dirty:
