@@ -59,6 +59,17 @@ def _deployment_view(deployment: dict) -> dict:
     }
 
 
+def _next_event_seq(state: dict) -> int:
+    max_seq = 0
+    for scan in state["scans"]:
+        if scan["event_seq"] > max_seq:
+            max_seq = scan["event_seq"]
+    for advisory in state["advisories"].values():
+        if advisory["event_seq"] > max_seq:
+            max_seq = advisory["event_seq"]
+    return max_seq + 1
+
+
 def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
     return {
         "deployment_id": exposure["deployment_id"],
@@ -268,6 +279,7 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
             "likelihood": parsed["likelihood"],
             "published_day": day,
             "exploited_day": None,
+            "event_seq": _next_event_seq(state),
         }
         tx.set(["advisories", advisory_id], advisory)
         offset = fix_by_offset(advisory["severity"])
@@ -429,6 +441,7 @@ def _handle_scans(
                 "day": day,
                 "packages": [dict(item) for item in new_packages],
                 "source": "direct",
+                "event_seq": _next_event_seq(state),
             },
         )
         tx.accept_day(day, 200)

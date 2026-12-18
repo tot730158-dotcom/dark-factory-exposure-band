@@ -64,7 +64,7 @@ _DEPLOYMENT_STATE_KEYS = (
     "packages",
     "last_scan_day",
 )
-_ADVISORY_STATE_KEYS = (
+_ADVISORY_RESPONSE_KEYS = (
     "advisory_id",
     "package",
     "ranges",
@@ -73,7 +73,8 @@ _ADVISORY_STATE_KEYS = (
     "published_day",
     "exploited_day",
 )
-_SCAN_KEYS = ("deployment_id", "day", "packages", "source")
+_ADVISORY_STATE_KEYS = _ADVISORY_RESPONSE_KEYS + ("event_seq",)
+_SCAN_KEYS = ("deployment_id", "day", "packages", "source", "event_seq")
 _CHANGE_KEYS = (
     "deployment_id",
     "day",
@@ -286,6 +287,9 @@ def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
                 raise validation_error(f"{field}.exploited_day precedes published_day")
             if exploited_day > highest_day:
                 raise validation_error(f"{field}.exploited_day exceeds highest_day")
+        event_seq = item["event_seq"]
+        if not is_int(event_seq) or event_seq < 1:
+            raise validation_error(f"{field}.event_seq must be an integer >= 1")
         advisories[advisory_id] = {
             "advisory_id": advisory_id,
             "package": package,
@@ -294,6 +298,7 @@ def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
             "likelihood": likelihood,
             "published_day": published_day,
             "exploited_day": exploited_day,
+            "event_seq": event_seq,
         }
     return advisories
 
@@ -390,6 +395,7 @@ def _validate_scans(
     scans = []
     latest: dict[str, dict] = {}
     last_day = -1
+    last_event_seq = 0
     for index, item in enumerate(raw):
         field = f"state.scans[{index}]"
         require_object(item, _SCAN_KEYS, field=field)
@@ -402,6 +408,12 @@ def _validate_scans(
         if day < last_day:
             raise validation_error("state.scans days must be nondecreasing")
         last_day = day
+        event_seq = item["event_seq"]
+        if not is_int(event_seq) or event_seq < 1:
+            raise validation_error(f"{field}.event_seq must be an integer >= 1")
+        if event_seq <= last_event_seq:
+            raise validation_error("state.scans event_seq must be strictly increasing")
+        last_event_seq = event_seq
         packages = _validate_package_list(
             item["packages"], f"{field}.packages", release_pairs, require_sorted=True
         )
@@ -413,6 +425,7 @@ def _validate_scans(
             "day": day,
             "packages": packages,
             "source": source,
+            "event_seq": event_seq,
         }
         scans.append(record)
         latest[deployment_id] = record
@@ -501,20 +514,11 @@ def _validate_changes(
     return changes
 
 
-def _validate_exposures(
-    raw: Any,
+def _simulate_open_exposures(
     deployments: dict[str, dict],
     advisories: dict[str, dict],
-    highest_day: int,
+    scans: list[dict],
 ) -> dict[str, dict]:
-    if type(raw) is list:
-        if raw == []:
-            raw = {}
-        else:
-            raise validation_error("state.exposures must be an object")
-    if type(raw) is not dict:
-        raise validation_error("state.exposures must be an object")
-
     version_cache: dict[str, tuple[int, int, int]] = {}
 
     def vt(value: str) -> tuple[int, int, int]:
@@ -524,63 +528,173 @@ def _validate_exposures(
             version_cache[value] = cached
         return cached
 
-    ranges_by_advisory: dict[str, list[tuple]] = {}
-    advisories_by_package: dict[str, list[tuple[str, list[tuple]]]] = {}
+    advisory_meta: dict[str, dict] = {}
     for advisory_id, advisory in advisories.items():
         parsed_ranges = []
         for rng in advisory["ranges"]:
             intro = None if rng["introduced"] is None else vt(rng["introduced"])
             fixed = None if rng["fixed"] is None else vt(rng["fixed"])
             parsed_ranges.append((intro, fixed))
-        ranges_by_advisory[advisory_id] = parsed_ranges
-        advisories_by_package.setdefault(advisory["package"], []).append(
-            (advisory_id, parsed_ranges)
-        )
+        advisory_meta[advisory_id] = {
+            "package": advisory["package"],
+            "ranges": parsed_ranges,
+            "offset": fix_by_offset(advisory["severity"]),
+            "published_day": advisory["published_day"],
+        }
 
-    expected: dict[str, tuple[str, str, str]] = {}
-    for deployment_id, deployment in deployments.items():
-        for entry in deployment["packages"]:
-            package = entry["package"]
-            version_text = entry["version"]
-            version = vt(version_text)
-            for advisory_id, parsed_ranges in advisories_by_package.get(package, []):
+    events = []
+    for scan in scans:
+        events.append((scan["event_seq"], 0, "scan", scan))
+    for advisory_id, advisory in advisories.items():
+        events.append((advisory["event_seq"], 1, "advisory", advisory_id))
+    events.sort(key=lambda item: item[0])
+
+    active_ids_by_package: dict[str, list[str]] = {}
+    current_packages: dict[str, dict[str, str]] = {
+        deployment_id: {} for deployment_id in deployments
+    }
+    open_by_key: dict[str, dict] = {}
+    open_by_dep: dict[str, dict[str, dict]] = {
+        deployment_id: {} for deployment_id in deployments
+    }
+
+    for _, _, kind, payload in events:
+        if kind == "advisory":
+            advisory_id = payload
+            meta = advisory_meta[advisory_id]
+            package = meta["package"]
+            ranges = meta["ranges"]
+            offset = meta["offset"]
+            published_day = meta["published_day"]
+            active_ids_by_package.setdefault(package, []).append(advisory_id)
+            for deployment_id, running in current_packages.items():
+                version = running.get(package)
+                if version is None:
+                    continue
+                v = vt(version)
                 holds = False
-                for intro, fixed in parsed_ranges:
-                    if (intro is None or version >= intro) and (fixed is None or version < fixed):
+                for intro, fixed in ranges:
+                    if (intro is None or v >= intro) and (fixed is None or v < fixed):
                         holds = True
                         break
                 if holds:
-                    expected[f"{deployment_id}/{advisory_id}"] = (
-                        deployment_id,
-                        advisory_id,
-                        version_text,
-                    )
+                    record = {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "opened_day": published_day,
+                        "fix_by": published_day + offset,
+                        "version": version,
+                    }
+                    key = f"{deployment_id}/{advisory_id}"
+                    open_by_key[key] = record
+                    open_by_dep[deployment_id][advisory_id] = record
+            continue
 
+        scan = payload
+        deployment_id = scan["deployment_id"]
+        day = scan["day"]
+        new_packages = {
+            item["package"]: item["version"] for item in scan["packages"]
+        }
+        new_hold: dict[str, str] = {}
+        for package, version in new_packages.items():
+            advisory_ids = active_ids_by_package.get(package)
+            if not advisory_ids:
+                continue
+            v = vt(version)
+            for advisory_id in advisory_ids:
+                ranges = advisory_meta[advisory_id]["ranges"]
+                for intro, fixed in ranges:
+                    if (intro is None or v >= intro) and (fixed is None or v < fixed):
+                        new_hold[advisory_id] = version
+                        break
+        dep_open = open_by_dep[deployment_id]
+        for advisory_id in list(dep_open.keys()):
+            if advisory_id not in new_hold:
+                dep_open.pop(advisory_id)
+                open_by_key.pop(f"{deployment_id}/{advisory_id}", None)
+        for advisory_id, version in new_hold.items():
+            old = dep_open.get(advisory_id)
+            if old is not None:
+                if old["version"] != version:
+                    record = dict(old)
+                    record["version"] = version
+                    dep_open[advisory_id] = record
+                    open_by_key[f"{deployment_id}/{advisory_id}"] = record
+            else:
+                offset = advisory_meta[advisory_id]["offset"]
+                record = {
+                    "deployment_id": deployment_id,
+                    "advisory_id": advisory_id,
+                    "opened_day": day,
+                    "fix_by": day + offset,
+                    "version": version,
+                }
+                dep_open[advisory_id] = record
+                open_by_key[f"{deployment_id}/{advisory_id}"] = record
+        current_packages[deployment_id] = new_packages
+    return open_by_key
+
+
+def _validate_event_timeline(
+    advisories: dict[str, dict], scans: list[dict]
+) -> None:
+    events = []
+    for advisory in advisories.values():
+        events.append((advisory["event_seq"], advisory["published_day"], "advisory"))
+    for scan in scans:
+        events.append((scan["event_seq"], scan["day"], "scan"))
+    events.sort(key=lambda item: item[0])
+    seen = set()
+    last_day = -1
+    for event_seq, day, kind in events:
+        if event_seq in seen:
+            raise validation_error("scan/advisory event_seq values must be unique")
+        seen.add(event_seq)
+        if day < last_day:
+            raise validation_error("scan/advisory event days must be nondecreasing by event_seq")
+        last_day = day
+
+
+def _validate_exposures(
+    raw: Any,
+    deployments: dict[str, dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    highest_day: int,
+) -> dict[str, dict]:
+    if type(raw) is list:
+        if raw == []:
+            raw = {}
+        else:
+            raise validation_error("state.exposures must be an object")
+    if type(raw) is not dict:
+        raise validation_error("state.exposures must be an object")
+    expected = _simulate_open_exposures(deployments, advisories, scans)
+    if set(raw.keys()) != set(expected.keys()):
+        raise validation_error("state.exposures does not match open exposure history")
     exposures: dict[str, dict] = {}
     for key, item in raw.items():
-        if type(key) is not str or key not in expected:
-            raise validation_error(f"exposure {key!r} does not match a holding deployment/advisory pair")
         field = f"state.exposures[{key}]"
         require_object(item, _EXPOSURE_KEYS, field=field)
         deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
         advisory_id = validate_id(item["advisory_id"], f"{field}.advisory_id")
-        if key != f"{deployment_id}/{advisory_id}":
-            raise validation_error(f"{field} key does not match deployment_id/advisory_id")
-        exp_deployment_id, exp_advisory_id, exp_version = expected[key]
-        if (deployment_id, advisory_id) != (exp_deployment_id, exp_advisory_id):
-            raise validation_error(f"{field} does not match its key")
-        advisory = advisories[advisory_id]
         version = validate_version(item["version"], f"{field}.version")
-        if version != exp_version:
-            raise validation_error(f"{field}.version does not match the running version")
         opened_day = validate_day(item["opened_day"], f"{field}.opened_day")
-        if opened_day < advisory["published_day"]:
-            raise validation_error(f"{field}.opened_day precedes advisory publication")
+        fix_by = validate_day(item["fix_by"], f"{field}.fix_by")
         if opened_day > highest_day:
             raise validation_error(f"{field}.opened_day exceeds highest_day")
-        fix_by = validate_day(item["fix_by"], f"{field}.fix_by")
-        if fix_by != opened_day + fix_by_offset(advisory["severity"]):
-            raise validation_error(f"{field}.fix_by does not match opened_day and severity")
+        exp = expected[key]
+        if key != f"{deployment_id}/{advisory_id}":
+            raise validation_error(f"{field} key does not match deployment_id/advisory_id")
+        if (
+            deployment_id != exp["deployment_id"]
+            or advisory_id != exp["advisory_id"]
+            or version != exp["version"]
+            or opened_day != exp["opened_day"]
+            or fix_by != exp["fix_by"]
+        ):
+            raise validation_error(f"{field} does not match exposure history")
         exposures[key] = {
             "deployment_id": deployment_id,
             "advisory_id": advisory_id,
@@ -588,11 +702,7 @@ def _validate_exposures(
             "fix_by": fix_by,
             "version": version,
         }
-
-    if set(exposures.keys()) != set(expected.keys()):
-        raise validation_error("state.exposures does not match all holding pairs")
     return exposures
-
 
 def _validate_token_changes(
     raw: Any,
@@ -717,7 +827,7 @@ def _validate_error_response(response_body: Any, field: str) -> str:
 def _validate_advisory_response(response_body: Any, field: str) -> dict:
     require_object(response_body, ("advisory",), field=field)
     advisory = response_body["advisory"]
-    require_object(advisory, _ADVISORY_STATE_KEYS, field=f"{field}.advisory")
+    require_object(advisory, _ADVISORY_RESPONSE_KEYS, field=f"{field}.advisory")
     return advisory
 
 
@@ -1374,10 +1484,13 @@ def validate_state(state: Any) -> dict:
         state["exposures"] = {}
         return state
 
+    _validate_event_timeline(advisories, scans)
     token_changes, used_list, used_set = _validate_token_changes(
         state["token_changes"], teams, role_tokens, highest_day, state["used_tokens"]
     )
-    exposures = _validate_exposures(state["exposures"], deployments, advisories, highest_day)
+    exposures = _validate_exposures(
+        state["exposures"], deployments, advisories, scans, highest_day
+    )
 
     max_recorded_day = 0
     for release in releases:

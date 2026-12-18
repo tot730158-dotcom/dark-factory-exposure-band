@@ -1213,6 +1213,9 @@ class PersistenceAndImportTests(W3Base):
                       "opened_day": 4, "fix_by": 11, "version": "1.0.0"}))
         forge(lambda s: s["exposures"]["d1/A1"].__setitem__("fix_by", 12))
         forge(lambda s: s["exposures"]["d1/A1"].__setitem__("opened_day", 3))
+        # In-bounds and offset-consistent, but wrong relative to publication/scan history.
+        forge(lambda s: s["exposures"]["d1/A1"].update({"opened_day": 5, "fix_by": 12}))
+        forge(lambda s: s["exposures"]["d1/A1"].update({"opened_day": 4, "fix_by": 11, "version": "1.0.0"}))
         forge(lambda s: s["exposures"]["d1/A1"].__setitem__("version", "1.0.0"))
         forge(lambda s: s["exposures"]["d1/A1"].__setitem__("deployment_id", "d2"))
         forge(lambda s: s["exposures"]["d1/A1"].__setitem__("extra", 1))
@@ -1264,6 +1267,51 @@ class PersistenceAndImportTests(W3Base):
         st, payload = api_call(valid.port, "POST", "/_test/import", body=doc)
         self.assertEqual(st, 204, payload)
         self.assertEqual(self.export(valid), doc)
+
+    def test_exposure_opened_day_tied_to_publication_scan_and_reopen_history(self):
+        # Exact checker repro: published/scan day 2, change day 3 must not move opened_day.
+        self.assertEqual(self.release("a", "1.0.0", 0, "rel-a")[0], 201)
+        self.assertEqual(self.scan("d1", [{"package": "a", "version": "1.0.0"}], 2, "scan-a")[0], 200)
+        self.assertEqual(self.advisory(
+            "A", "a", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 75, 10, 2, "adv-A"
+        )[0], 201)
+        self.assertEqual(self.change("d1", 3, "chg-d1", criticality=4)[0], 200)
+        doc = self.export()
+        self.assertEqual(doc["state"]["exposures"]["d1/A"], {
+            "deployment_id": "d1", "advisory_id": "A",
+            "opened_day": 2, "fix_by": 32, "version": "1.0.0",
+        })
+        target = self.start_server()
+        baseline = self.export_raw(target)
+        forged_state = copy.deepcopy(doc["state"])
+        forged_state["exposures"]["d1/A"]["opened_day"] = 3
+        forged_state["exposures"]["d1/A"]["fix_by"] = 33
+        st, payload = api_call(target.port, "POST", "/_test/import",
+                               body=recompute_checksum(forged_state))
+        self.assert_422(st, payload)
+        self.assertEqual(self.export_raw(target), baseline)
+
+        # Close/reopen: current exposure opened at reopen scan day 3, not earlier day 1.
+        self.assertEqual(self.release("a", "2.0.0", 4, "rel-a-fixed")[0], 201)
+        self.assertEqual(self.scan("d1", [{"package": "a", "version": "2.0.0"}], 4, "scan-close")[0], 200)
+        self.assertEqual(self.exposure_pairs(), [])
+        self.assertEqual(self.scan("d1", [{"package": "a", "version": "1.0.0"}], 5, "scan-reopen")[0], 200)
+        doc2 = self.export()
+        self.assertEqual(doc2["state"]["exposures"]["d1/A"]["opened_day"], 5)
+        self.assertEqual(doc2["state"]["exposures"]["d1/A"]["fix_by"], 35)
+        self.assertEqual(api_call(self.port, "POST", "/_test/import", body=doc2)[0], 204)
+        target2 = self.start_server()
+        st, payload = api_call(target2.port, "POST", "/_test/import", body=doc2)
+        self.assertEqual(st, 204, payload)
+        baseline2 = self.export_raw(target2)
+        for opened, fix_by in [(2, 32), (4, 34), (6, 36)]:
+            forged = copy.deepcopy(doc2["state"])
+            forged["exposures"]["d1/A"]["opened_day"] = opened
+            forged["exposures"]["d1/A"]["fix_by"] = fix_by
+            st, payload = api_call(target2.port, "POST", "/_test/import",
+                                   body=recompute_checksum(forged))
+            self.assert_422(st, payload)
+            self.assertEqual(self.export_raw(target2), baseline2)
 
     def test_50_concurrent_reads_and_mutations_smoke(self):
         self.release("p", "1.0.0", 0, "rel-p")
