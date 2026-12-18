@@ -986,6 +986,7 @@ class PlanPersistenceImportTests(W4Base):
         forge(lambda s: s["plans"].__setitem__("\u2075", s["plans"].pop("1")))
         forge(lambda s: s["plans"].__setitem__("\u00b2", s["plans"].pop("1")))
         forge(lambda s: s["plans"].__setitem__("\u0661", s["plans"].pop("1")))
+        forge(lambda s: s["plans"].__setitem__("9" * 5000, s["plans"].pop("1")))
         forge(lambda s: s["plans"]["1"].__setitem__("slots", 1001))
         forge(lambda s: s["plans"]["1"].__setitem__("slots", 0))
         forge(lambda s: s["plans"]["2"].__setitem__(

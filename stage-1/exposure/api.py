@@ -569,7 +569,7 @@ def _parse_exposure_query(query: str) -> tuple[str | None, int, tuple[str, str] 
         deployment_id = validate_id(params["deployment_id"], "deployment_id")
     if "limit" in params:
         text = params["limit"]
-        if _LIMIT_RE.fullmatch(text) is None:
+        if len(text) > 3 or _LIMIT_RE.fullmatch(text) is None:
             raise validation_error("limit must be an integer from 1 to 500")
         limit = int(text)
         if limit < 1 or limit > 500:

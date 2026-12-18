@@ -929,6 +929,7 @@ class ExposuresQueryTests(W3Base):
             "limit=abc",
             "limit=",
             "limit=01",
+            "limit=" + "9" * 5000,
             "after=",
             "after=d1",
             "after=d1/",

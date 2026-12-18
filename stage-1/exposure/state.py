@@ -773,7 +773,10 @@ def _validate_plans(
     for key, item in raw.items():
         if type(key) is not str or re.fullmatch(r"0|[1-9][0-9]*", key) is None:
             raise validation_error("state.plans keys must be canonical non-negative day strings")
-        key_day = int(key)
+        try:
+            key_day = int(key)
+        except ValueError as exc:
+            raise validation_error("state.plans key is out of range") from exc
         field = f"state.plans[{key}]"
         require_object(item, _PLAN_KEYS, field=field)
         day = validate_day(item["day"], f"{field}.day")
