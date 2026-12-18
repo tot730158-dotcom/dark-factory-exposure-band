@@ -618,6 +618,7 @@ def convert_stage1_document(doc: Any) -> dict:
 
     converted = {
         "highest_day": raw["highest_day"],
+        "accept_seq": 0,
         "feed_token": raw["feed_token"],
         "scanner_token": raw["scanner_token"],
         "ops_token": raw["ops_token"],

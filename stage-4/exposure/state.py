@@ -16,6 +16,7 @@ from .requirements import DeploymentRequirementGraph
 from .stage2 import STAGE2_FORMAT, convert_stage2_document
 from .stage3_legacy import STAGE3_FORMAT, convert_stage3_document
 from .stage3_plans import Stage3PlanSelector, plan_rule3_valid
+from .timeline import ExposureEngine, parse_ranges as _parse_timeline_ranges, version_in_parsed_ranges
 from .stage1 import (
     STAGE1_FORMAT,
     convert_stage1_document,
@@ -70,6 +71,7 @@ SCHEMA = "exposure-stage4-state-v5"
 
 STATE_KEYS = (
     "highest_day",
+    "accept_seq",
     "feed_token",
     "scanner_token",
     "ops_token",
@@ -153,7 +155,13 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "request_yank_count",
     "request_freeze_count",
 )
-_IDEMPOTENCY_OPTIONAL_KEYS = ("legacy_stage1", "legacy_stage2", "legacy_stage3")
+_IDEMPOTENCY_OPTIONAL_KEYS = (
+    "legacy_stage1",
+    "legacy_stage2",
+    "legacy_stage3",
+    "accept_seq",
+    "scan_event_seq",
+)
 _STATE_OPTIONAL_KEYS = ("legacy_stage1_keys", "as_of_floor")
 
 
@@ -218,6 +226,7 @@ _CHANGE_PATH_RE = re.compile(r"/deployments/([^/]+)/changes")
 def empty_state() -> dict:
     return {
         "highest_day": 0,
+        "accept_seq": 0,
         "feed_token": None,
         "scanner_token": None,
         "ops_token": None,
@@ -326,6 +335,7 @@ def validate_reset_body(body: Any) -> dict:
 
     return {
         "highest_day": 0,
+        "accept_seq": 0,
         "feed_token": feed_token,
         "scanner_token": scanner_token,
         "ops_token": ops_token,
@@ -841,8 +851,9 @@ def _validate_scans(
     if type(raw) is not list:
         raise validation_error("state.scans must be a list")
     scans = []
-    latest: dict[str, dict] = {}
-    last_day = -1
+    per_deployment: dict[str, list[dict]] = {
+        deployment_id: [] for deployment_id in deployments
+    }
     last_event_seq = 0
     for index, item in enumerate(raw):
         field = f"state.scans[{index}]"
@@ -853,9 +864,6 @@ def _validate_scans(
         day = validate_day(item["day"], f"{field}.day")
         if day > highest_day:
             raise validation_error(f"{field}.day exceeds highest_day")
-        if day < last_day:
-            raise validation_error("state.scans days must be nondecreasing")
-        last_day = day
         event_seq = item["event_seq"]
         if not is_int(event_seq) or event_seq < 1:
             raise validation_error(f"{field}.event_seq must be an integer >= 1")
@@ -891,11 +899,11 @@ def _validate_scans(
             "event_seq": event_seq,
         }
         scans.append(record)
-        latest[deployment_id] = record
+        per_deployment[deployment_id].append(record)
 
     for deployment_id, deployment in deployments.items():
-        latest_scan = latest.get(deployment_id)
-        if latest_scan is None:
+        dep_scans = per_deployment[deployment_id]
+        if not dep_scans:
             if deployment["last_scan_day"] is not None:
                 raise validation_error(
                     f"deployment {deployment_id} has last_scan_day without a scan record"
@@ -904,15 +912,17 @@ def _validate_scans(
                 raise validation_error(
                     f"deployment {deployment_id} has packages without a scan record"
                 )
-        else:
-            if deployment["last_scan_day"] != latest_scan["day"]:
-                raise validation_error(
-                    f"deployment {deployment_id} last_scan_day does not match its latest scan"
-                )
-            if deployment["packages"] != latest_scan["packages"]:
-                raise validation_error(
-                    f"deployment {deployment_id} packages do not match its latest scan"
-                )
+            continue
+        latest = max(dep_scans, key=lambda scan: (scan["day"], scan["event_seq"]))
+        highest_scan_day = max(scan["day"] for scan in dep_scans)
+        if deployment["last_scan_day"] != highest_scan_day:
+            raise validation_error(
+                f"deployment {deployment_id} last_scan_day does not match its latest scan"
+            )
+        if deployment["packages"] != latest["packages"]:
+            raise validation_error(
+                f"deployment {deployment_id} packages do not match its latest scan"
+            )
     return scans
 
 
@@ -1041,249 +1051,17 @@ def _simulate_open_exposures(
     max_event_seq: int | None = None,
     compute_via: bool = True,
 ) -> dict[str, dict]:
-    amendments = amendments or []
-    withdrawals = withdrawals or []
-    release_catalog = _build_release_catalog(releases) if compute_via else None
-    advisory_meta: dict[str, dict] = {}
-    current_advisory: dict[str, dict] = {}
-    for advisory_id, advisory in advisories.items():
-        ecosystem = advisory["ecosystem"]
-        advisory_meta[advisory_id] = {
-            "ecosystem": ecosystem,
-            "package": advisory["package"],
-            "published_day": advisory["published_day"],
-        }
-        current_advisory[advisory_id] = {
-            "ranges": _parse_ranges(advisory["published_ranges"], ecosystem),
-            "offset": fix_by_offset(advisory["published_severity"]),
-            "active": False,
-        }
-
-    events = []
-    for scan in scans:
-        if max_event_seq is not None and scan["event_seq"] > max_event_seq:
-            continue
-        events.append((scan["event_seq"], 0, "scan", scan))
-    for advisory_id, advisory in advisories.items():
-        if max_event_seq is not None and advisory["event_seq"] > max_event_seq:
-            continue
-        events.append((advisory["event_seq"], 1, "advisory", advisory_id))
-    for amendment in amendments:
-        if max_event_seq is not None and amendment["event_seq"] > max_event_seq:
-            continue
-        events.append((amendment["event_seq"], 2, "amendment", amendment))
-    for withdrawal in withdrawals:
-        if max_event_seq is not None and withdrawal["event_seq"] > max_event_seq:
-            continue
-        events.append((withdrawal["event_seq"], 3, "withdrawal", withdrawal))
-    events.sort(key=lambda item: item[0])
-
-    active_ids_by_package: dict[tuple[str, str], list[str]] = {}
-    current_packages: dict[str, dict[tuple[str, str], str]] = {
-        deployment_id: {} for deployment_id in deployments
-    }
-    open_by_key: dict[str, dict] = {}
-    open_by_dep: dict[str, dict[str, dict]] = {
-        deployment_id: {} for deployment_id in deployments
-    }
-    current_graphs: dict[str, DeploymentRequirementGraph] = {}
-
-    def deployment_graph(
-        deployment_id: str,
-        running: dict[tuple[str, str], str],
-    ) -> DeploymentRequirementGraph:
-        graph = current_graphs.get(deployment_id)
-        if graph is None:
-            packages_list = [
-                {"ecosystem": eco, "package": pkg, "version": ver}
-                for (eco, pkg), ver in running.items()
-            ]
-            graph = DeploymentRequirementGraph(
-                packages_list, release_catalog=release_catalog
-            )
-            current_graphs[deployment_id] = graph
-        return graph
-
-    def holds(version_text: str, advisory_id: str) -> bool:
-        ecosystem = advisory_meta[advisory_id]["ecosystem"]
-        return _parsed_version_in_ranges(
-            version_text, current_advisory[advisory_id]["ranges"], ecosystem
-        )
-
-    def open_record(
-        deployment_id: str,
-        advisory_id: str,
-        version: str,
-        opened_day: int,
-        day_offset: int,
-        running: dict[tuple[str, str], str],
-    ) -> dict:
-        ecosystem = advisory_meta[advisory_id]["ecosystem"]
-        record = {
-            "deployment_id": deployment_id,
-            "advisory_id": advisory_id,
-            "ecosystem": ecosystem,
-            "opened_day": opened_day,
-            "fix_by": opened_day + day_offset,
-            "version": version,
-        }
-        if compute_via:
-            graph = deployment_graph(deployment_id, running)
-            record["via"] = graph.via(
-                ecosystem, advisory_meta[advisory_id]["package"]
-            )
-        return record
-
-    for _seq, _tie, kind, payload in events:
-        if kind == "advisory":
-            advisory_id = payload
-            meta = advisory_meta[advisory_id]
-            package_key = (meta["ecosystem"], meta["package"])
-            published_day = meta["published_day"]
-            current_advisory[advisory_id]["active"] = True
-            current_advisory[advisory_id]["ranges"] = _parse_ranges(
-                advisories[advisory_id]["published_ranges"], meta["ecosystem"]
-            )
-            offset = fix_by_offset(advisories[advisory_id]["published_severity"])
-            current_advisory[advisory_id]["offset"] = offset
-            active_ids_by_package.setdefault(package_key, []).append(advisory_id)
-            for deployment_id, running in current_packages.items():
-                version = running.get(package_key)
-                if version is None:
-                    continue
-                if holds(version, advisory_id):
-                    record = open_record(
-                        deployment_id,
-                        advisory_id,
-                        version,
-                        published_day,
-                        offset,
-                        running,
-                    )
-                    key = f"{deployment_id}/{advisory_id}"
-                    open_by_key[key] = record
-                    open_by_dep[deployment_id][advisory_id] = record
-            continue
-
-        if kind == "amendment":
-            amendment = payload
-            advisory_id = amendment["advisory_id"]
-            meta = advisory_meta[advisory_id]
-            package_key = (meta["ecosystem"], meta["package"])
-            current_advisory[advisory_id]["ranges"] = _parse_ranges(
-                amendment["ranges"], meta["ecosystem"]
-            )
-            offset = fix_by_offset(amendment["severity"])
-            current_advisory[advisory_id]["offset"] = offset
-            amendment_day = amendment["day"]
-            for deployment_id, running in current_packages.items():
-                version = running.get(package_key)
-                if version is None:
-                    continue
-                key = f"{deployment_id}/{advisory_id}"
-                existing = open_by_dep[deployment_id].get(advisory_id)
-                if holds(version, advisory_id):
-                    if existing is not None:
-                        updated = dict(existing)
-                        updated["version"] = version
-                        updated["fix_by"] = existing["opened_day"] + offset
-                        if compute_via:
-                            graph = deployment_graph(deployment_id, running)
-                            updated["via"] = graph.via(
-                                meta["ecosystem"], meta["package"]
-                            )
-                        if updated != existing:
-                            open_by_dep[deployment_id][advisory_id] = updated
-                            open_by_key[key] = updated
-                    else:
-                        record = open_record(
-                            deployment_id,
-                            advisory_id,
-                            version,
-                            amendment_day,
-                            offset,
-                            running,
-                        )
-                        open_by_dep[deployment_id][advisory_id] = record
-                        open_by_key[key] = record
-                elif existing is not None:
-                    open_by_dep[deployment_id].pop(advisory_id, None)
-                    open_by_key.pop(key, None)
-            continue
-
-        if kind == "withdrawal":
-            withdrawal = payload
-            advisory_id = withdrawal["advisory_id"]
-            current_advisory[advisory_id]["active"] = False
-            for deployment_id in deployments:
-                if advisory_id in open_by_dep[deployment_id]:
-                    open_by_dep[deployment_id].pop(advisory_id, None)
-                    open_by_key.pop(f"{deployment_id}/{advisory_id}", None)
-            continue
-
-        scan = payload
-        deployment_id = scan["deployment_id"]
-        day = scan["day"]
-        new_packages = {
-            (item["ecosystem"], item["package"]): item["version"]
-            for item in scan["packages"]
-        }
-        new_hold: dict[str, str] = {}
-        for package_key, version in new_packages.items():
-            advisory_ids = active_ids_by_package.get(package_key)
-            if not advisory_ids:
-                continue
-            for advisory_id in advisory_ids:
-                if not current_advisory[advisory_id]["active"]:
-                    continue
-                if holds(version, advisory_id):
-                    new_hold[advisory_id] = version
-        dep_open = open_by_dep[deployment_id]
-        for advisory_id in list(dep_open.keys()):
-            if advisory_id not in new_hold:
-                dep_open.pop(advisory_id)
-                open_by_key.pop(f"{deployment_id}/{advisory_id}", None)
-        for advisory_id, version in new_hold.items():
-            old = dep_open.get(advisory_id)
-            if old is not None:
-                if old["version"] != version:
-                    record = dict(old)
-                    record["version"] = version
-                    dep_open[advisory_id] = record
-                    open_by_key[f"{deployment_id}/{advisory_id}"] = record
-            else:
-                meta = advisory_meta[advisory_id]
-                day_offset = current_advisory[advisory_id]["offset"]
-                record = {
-                    "deployment_id": deployment_id,
-                    "advisory_id": advisory_id,
-                    "ecosystem": meta["ecosystem"],
-                    "opened_day": day,
-                    "fix_by": day + day_offset,
-                    "version": version,
-                }
-                dep_open[advisory_id] = record
-                open_by_key[f"{deployment_id}/{advisory_id}"] = record
-        if compute_via:
-            packages_list = [
-                {"ecosystem": eco, "package": pkg, "version": ver}
-                for (eco, pkg), ver in new_packages.items()
-            ]
-            graph = DeploymentRequirementGraph(
-                packages_list, release_catalog=release_catalog
-            )
-            current_graphs[deployment_id] = graph
-            for advisory_id in list(dep_open.keys()):
-                meta = advisory_meta[advisory_id]
-                via = graph.via(meta["ecosystem"], meta["package"])
-                record = dep_open[advisory_id]
-                if record.get("via") != via:
-                    updated = dict(record)
-                    updated["via"] = via
-                    dep_open[advisory_id] = updated
-                    open_by_key[f"{deployment_id}/{advisory_id}"] = updated
-        current_packages[deployment_id] = new_packages
-    return open_by_key
+    engine = ExposureEngine(
+        deployments,
+        advisories,
+        scans,
+        releases,
+        amendments or [],
+        withdrawals or [],
+        cutoff_event_seq=max_event_seq,
+    )
+    engine.process_all()
+    return engine.snapshot_exposures(compute_via=compute_via)
 
 
 def _validate_event_timeline(
@@ -1303,16 +1081,19 @@ def _validate_event_timeline(
         events.append((withdrawal["event_seq"], withdrawal["day"], "withdrawal"))
     events.sort(key=lambda item: item[0])
     expected_seq = 1
-    last_day = -1
+    last_non_scan_day = -1
     for event_seq, day, kind in events:
         if event_seq != expected_seq:
             if event_seq < expected_seq:
                 raise validation_error("scan/advisory event_seq values must be unique")
             raise validation_error("scan/advisory event_seq values must be contiguous from 1")
         expected_seq += 1
-        if day < last_day:
-            raise validation_error("scan/advisory event days must be nondecreasing by event_seq")
-        last_day = day
+        if kind != "scan":
+            if day < last_non_scan_day:
+                raise validation_error(
+                    "advisory/amendment/withdrawal event days must be nondecreasing by event_seq"
+                )
+            last_non_scan_day = day
 
 
 def _validate_exposures(
@@ -1420,23 +1201,15 @@ def _validate_plans(
             if change["day"] == day:
                 possible_windows.append(list(change["windows"]))
 
-        dep_scans = [s for s in scans if s["deployment_id"] == deployment_id]
-        baseline: dict[tuple[str, str], str] = {}
+        dep_scans = [s for s in scans if s["deployment_id"] == deployment_id and s["day"] <= day]
+        possible_packages: list[dict[tuple[str, str], str]] = [{}]
         for scan in dep_scans:
-            if scan["day"] < day:
-                baseline = {
+            possible_packages.append(
+                {
                     (item["ecosystem"], item["package"]): item["version"]
                     for item in scan["packages"]
                 }
-        possible_packages = [baseline]
-        for scan in dep_scans:
-            if scan["day"] == day:
-                possible_packages.append(
-                    {
-                        (item["ecosystem"], item["package"]): item["version"]
-                        for item in scan["packages"]
-                    }
-                )
+            )
         result = (possible_windows, possible_packages)
         state_cache[cache_key] = result
         return result
@@ -1618,30 +1391,38 @@ def _validate_plan_policies(
         if freeze_count > len(freezes):
             raise validation_error(f"plan {key} freeze context exceeds freeze history")
         day = plan["day"]
-        events_before = (
-            sum(1 for scan in scans if scan["day"] < day)
-            + sum(
-                1
-                for advisory in advisories.values()
-                if advisory["published_day"] < day
-            )
-            + sum(1 for amendment in amendments if amendment["day"] < day)
-            + sum(1 for withdrawal in withdrawals if withdrawal["day"] < day)
-        )
-        events_through = (
-            sum(1 for scan in scans if scan["day"] <= day)
-            + sum(
-                1
-                for advisory in advisories.values()
-                if advisory["published_day"] <= day
-            )
-            + sum(1 for amendment in amendments if amendment["day"] <= day)
-            + sum(1 for withdrawal in withdrawals if withdrawal["day"] <= day)
-        )
-        if not (events_before <= event_seq <= events_through):
-            raise validation_error(
-                f"plan {key} event_seq context conflicts with event day ordering"
-            )
+        for advisory in advisories.values():
+            if advisory["published_day"] < day and advisory["event_seq"] > event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+            if advisory["published_day"] > day and advisory["event_seq"] <= event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+        for amendment in amendments:
+            if amendment["day"] < day and amendment["event_seq"] > event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+            if amendment["day"] > day and amendment["event_seq"] <= event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+        for withdrawal in withdrawals:
+            if withdrawal["day"] < day and withdrawal["event_seq"] > event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+            if withdrawal["day"] > day and withdrawal["event_seq"] <= event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
+        for scan in scans:
+            if scan["day"] > day and scan["event_seq"] <= event_seq:
+                raise validation_error(
+                    f"plan {key} event_seq context conflicts with event day ordering"
+                )
         releases_before = sum(1 for release in releases if release["day"] < day)
         releases_through = sum(1 for release in releases if release["day"] <= day)
         if not (releases_before <= release_count <= releases_through):
@@ -1745,14 +1526,24 @@ def _validate_plan_policies(
                         compute_via=False,
                     )
                     exposure_sim_cache[event_seq] = exposures_at_plan
-            packages_by_dep: dict[str, list[dict]] = {
-                deployment_id: [] for deployment_id in deployments
-            }
+            latest_scan_by_dep: dict[str, dict] = {}
             for scan in scans:
                 if scan["event_seq"] <= event_seq:
-                    packages_by_dep[scan["deployment_id"]] = [
-                        dict(item) for item in scan["packages"]
-                    ]
+                    deployment_id = scan["deployment_id"]
+                    current_scan = latest_scan_by_dep.get(deployment_id)
+                    if current_scan is None or (
+                        scan["day"],
+                        scan["event_seq"],
+                    ) > (current_scan["day"], current_scan["event_seq"]):
+                        latest_scan_by_dep[deployment_id] = scan
+            packages_by_dep: dict[str, list[dict]] = {
+                deployment_id: (
+                    [dict(item) for item in latest_scan_by_dep[deployment_id]["packages"]]
+                    if deployment_id in latest_scan_by_dep
+                    else []
+                )
+                for deployment_id in deployments
+            }
             releases_available = releases[:release_count]
             yanks_available = yanks[:yank_count]
             changes_available = changes[:change_count]
@@ -2169,7 +1960,30 @@ def _validate_change_response_history(
     day: int,
     deployment_id: str,
     scans: list[dict],
+    accepted_scans: list[dict] | None = None,
 ) -> None:
+    if accepted_scans is not None:
+        dep_scans = [
+            scan for scan in accepted_scans if scan["deployment_id"] == deployment_id
+        ]
+        if not dep_scans:
+            expected_packages: list[dict] = []
+            expected_last = None
+        else:
+            latest = max(
+                dep_scans, key=lambda scan: (scan["day"], scan["event_seq"])
+            )
+            expected_packages = latest["packages"]
+            expected_last = max(scan["day"] for scan in dep_scans)
+        if last_scan_day != expected_last:
+            raise validation_error(
+                "change response last_scan_day does not match accepted scan history"
+            )
+        if packages != expected_packages:
+            raise validation_error(
+                "change response packages do not match accepted scan history"
+            )
+        return
     dep_scans = [scan for scan in scans if scan["deployment_id"] == deployment_id]
     if last_scan_day is None:
         if packages:
@@ -2193,6 +2007,31 @@ def _validate_change_response_history(
     else:
         if not any(scan["packages"] == packages for scan in same_day_scans):
             raise validation_error("change response packages do not match any scan that day")
+
+
+def _deployment_allowed_values(
+    deployment_id: str,
+    deployments: dict[str, dict],
+    changes: list[dict],
+    max_day: int,
+) -> set:
+    dep_changes = [
+        change for change in changes if change["deployment_id"] == deployment_id
+    ]
+    if dep_changes:
+        initial = (
+            dep_changes[0]["previous_criticality"],
+            tuple(dep_changes[0]["previous_windows"]),
+        )
+    else:
+        current = deployments[deployment_id]
+        initial = (current["criticality"], tuple(current["windows"]))
+    allowed = {initial}
+    for change in dep_changes:
+        if change["day"] > max_day:
+            continue
+        allowed.add((change["criticality"], tuple(change["windows"])))
+    return allowed
 
 
 def _validate_legacy_deployment_response(
@@ -2666,7 +2505,11 @@ def _validate_legacy_idempotency_record(
                         )
                     release = _find_release(release_catalog, eco, pkg, ver)
                     release_day = release["day"] if release is not None else None
-                    if release_day is not None and release_day < request_highest_day:
+                    if (
+                        release_day is not None
+                        and release_day <= parsed["day"]
+                        and release_day < request_highest_day
+                    ):
                         raise validation_error(
                             f"{sub} was already released before this request could fail"
                         )
@@ -2883,6 +2726,7 @@ def _validate_idempotency_record(
     freeze_day_cache: dict,
     success_day_counts: dict[int, int],
     legacy_success_day_counts: dict[int, int],
+    scan_accept_map: dict[int, int | None],
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(
@@ -2951,34 +2795,80 @@ def _validate_idempotency_record(
     scan_match = _SCAN_PATH_RE.fullmatch(path)
     change_match = _CHANGE_PATH_RE.fullmatch(path)
     is_success = _record_is_success(path, status)
+    legacy_shape_early = (
+        record.get("legacy_stage1") is True
+        or record.get("legacy_stage2") is True
+        or record.get("legacy_stage3") is True
+    )
+    if legacy_shape_early and ("accept_seq" in record or "scan_event_seq" in record):
+        raise validation_error(
+            f"{field} legacy record cannot carry stage-4 acceptance context"
+        )
+    if "accept_seq" in record:
+        seq_value = record["accept_seq"]
+        if not is_int(seq_value) or seq_value < 1:
+            raise validation_error(f"{field}.accept_seq must be an integer >= 1")
+        if not is_success:
+            raise validation_error(f"{field}.accept_seq is only valid on success records")
+    elif is_success and not legacy_shape_early:
+        raise validation_error(f"{field}.accept_seq is required on native success records")
+    if "scan_event_seq" in record:
+        seq_value = record["scan_event_seq"]
+        if not is_int(seq_value) or seq_value < 1:
+            raise validation_error(
+                f"{field}.scan_event_seq must be an integer >= 1"
+            )
+        if scan_match is None or not is_success:
+            raise validation_error(
+                f"{field}.scan_event_seq is only valid on scan success records"
+            )
+    elif (
+        is_success
+        and scan_match is not None
+        and not legacy_shape_early
+    ):
+        raise validation_error(f"{field}.scan_event_seq is required on scan success records")
     raw_request_day = (
         request_body.get("day") if type(request_body) is dict else None
     )
     if is_success and is_int(raw_request_day):
         success_day = raw_request_day
-        if request_highest_day > success_day:
-            raise validation_error(
-                f"{field}.request_highest_day exceeds the success request day"
-            )
-        if success_day == 0:
-            if request_highest_day != 0:
+        late_scan_success = (
+            scan_match is not None and request_highest_day > success_day
+        )
+        if late_scan_success:
+            if request_highest_day - success_day > 14:
+                raise validation_error(
+                    f"{field}.request_highest_day exceeds the allowed late scan window"
+                )
+            if success_day_counts.get(request_highest_day, 0) <= 0:
                 raise validation_error(
                     f"{field}.request_highest_day conflicts with accepted history"
                 )
         else:
-            earlier_days = [
-                day for day in success_day_counts if day < success_day
-            ]
-            highest_prior_day = max(earlier_days) if earlier_days else 0
-            same_day_count = success_day_counts.get(success_day, 0)
-            if request_highest_day == highest_prior_day:
-                pass
-            elif request_highest_day == success_day and same_day_count >= 2:
-                pass
-            else:
+            if request_highest_day > success_day:
                 raise validation_error(
-                    f"{field}.request_highest_day conflicts with accepted history"
+                    f"{field}.request_highest_day exceeds the success request day"
                 )
+            if success_day == 0:
+                if request_highest_day != 0:
+                    raise validation_error(
+                        f"{field}.request_highest_day conflicts with accepted history"
+                    )
+            else:
+                earlier_days = [
+                    day for day in success_day_counts if day < success_day
+                ]
+                highest_prior_day = max(earlier_days) if earlier_days else 0
+                same_day_count = success_day_counts.get(success_day, 0)
+                if request_highest_day == highest_prior_day:
+                    pass
+                elif request_highest_day == success_day and same_day_count >= 2:
+                    pass
+                else:
+                    raise validation_error(
+                        f"{field}.request_highest_day conflicts with accepted history"
+                    )
     elif request_highest_day != 0 and success_day_counts.get(
         request_highest_day, 0
     ) <= 0:
@@ -3641,24 +3531,89 @@ def _validate_idempotency_record(
                 parsed["packages"],
                 key=lambda item: (item["ecosystem"], item["package"]),
             )
-            if packages != expected_packages:
-                raise validation_error(f"{field} scan response packages do not match request")
-            if last_scan_day != parsed["day"]:
-                raise validation_error(f"{field} scan response last_scan_day does not match request")
-            _validate_scan_response_history(
-                view, packages, last_scan_day, parsed["day"],
-                deployment_id, deployments, changes,
-            )
-            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if legacy_shape_early:
+                if packages != expected_packages:
+                    raise validation_error(f"{field} scan response packages do not match request")
+                if last_scan_day != parsed["day"]:
+                    raise validation_error(f"{field} scan response last_scan_day does not match request")
+                _validate_scan_response_history(
+                    view, packages, last_scan_day, parsed["day"],
+                    deployment_id, deployments, changes,
+                )
+                _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            else:
+                scan_seq = record["scan_event_seq"]
+                matching_scans = [
+                    scan for scan in scans if scan["event_seq"] == scan_seq
+                ]
+                if len(matching_scans) != 1:
+                    raise validation_error(
+                        f"{field}.scan_event_seq does not identify one scan"
+                    )
+                stored_scan = matching_scans[0]
+                if (
+                    stored_scan["deployment_id"] != deployment_id
+                    or stored_scan["day"] != parsed["day"]
+                    or stored_scan["packages"] != expected_packages
+                ):
+                    raise validation_error(
+                        f"{field}.scan_event_seq does not match the request"
+                    )
+                dep_scans = [
+                    scan
+                    for scan in scans
+                    if scan["deployment_id"] == deployment_id
+                    and scan["event_seq"] <= scan_seq
+                ]
+                latest = max(
+                    dep_scans, key=lambda item: (item["day"], item["event_seq"])
+                )
+                if packages != latest["packages"]:
+                    raise validation_error(
+                        f"{field} scan response packages do not match deployment state"
+                    )
+                expected_last = max(item["day"] for item in dep_scans)
+                if last_scan_day != expected_last:
+                    raise validation_error(
+                        f"{field} scan response last_scan_day does not match deployment state"
+                    )
+                allowed_values = _deployment_allowed_values(
+                    deployment_id, deployments, changes, request_highest_day
+                )
+                if (
+                    view["criticality"],
+                    tuple(view["windows"]),
+                ) not in allowed_values:
+                    raise validation_error(
+                        f"{field} scan response deployment values do not match change history"
+                    )
+                if parsed["day"] < request_highest_day - 14:
+                    raise validation_error(
+                        f"{field} scan success day is below the allowed late window"
+                    )
             if unreleased_pairs:
                 raise validation_error(f"{field}.unreleased_pairs must be empty for successful scans")
         else:
             code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "unknown_release"):
                 raise validation_error(f"{field} 409 response code is invalid for scans")
-            if code == "stale_time" and not (parsed["day"] < highest_day):
-                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
-            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+            if code == "stale_time":
+                if not (parsed["day"] < request_highest_day - 14):
+                    raise validation_error(
+                        f"{field} stale_time refusal day is not below the late-scan floor"
+                    )
+                _check_record_request_day(
+                    parsed["day"], request_highest_day, True, field
+                )
+            else:
+                if parsed["day"] < request_highest_day - 14:
+                    raise validation_error(
+                        f"{field} scan refusal day is below the allowed late window"
+                    )
+                if parsed["day"] >= request_highest_day:
+                    _check_record_request_day(
+                        parsed["day"], request_highest_day, False, field
+                    )
             if code == "stale_time":
                 if unreleased_pairs:
                     raise validation_error(f"{field}.unreleased_pairs must be empty for stale_time")
@@ -3689,7 +3644,11 @@ def _validate_idempotency_record(
                         )
                     release = _find_release(release_catalog, eco, pkg, ver)
                     release_day = release["day"] if release is not None else None
-                    if release_day is not None and release_day < request_highest_day:
+                    if (
+                        release_day is not None
+                        and release_day <= parsed["day"]
+                        and release_day < request_highest_day
+                    ):
                         raise validation_error(
                             f"{sub} was already released before this request could fail"
                         )
@@ -3717,9 +3676,32 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} change response criticality does not match request")
             if parsed["windows"] is not None and view["windows"] != parsed["windows"]:
                 raise validation_error(f"{field} change response windows do not match request")
-            _validate_change_response_history(
-                packages, last_scan_day, parsed["day"], deployment_id, scans
-            )
+            if "accept_seq" in record:
+                change_accept_seq = record["accept_seq"]
+                accepted_scans = [
+                    scan
+                    for scan in scans
+                    if (
+                        scan["event_seq"] in scan_accept_map
+                        and scan_accept_map[scan["event_seq"]] is not None
+                        and scan_accept_map[scan["event_seq"]] < change_accept_seq
+                    )
+                    or (
+                        scan["event_seq"] not in scan_accept_map
+                    )
+                ]
+                _validate_change_response_history(
+                    packages,
+                    last_scan_day,
+                    parsed["day"],
+                    deployment_id,
+                    scans,
+                    accepted_scans=accepted_scans,
+                )
+            else:
+                _validate_change_response_history(
+                    packages, last_scan_day, parsed["day"], deployment_id, scans
+                )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
             if unreleased_pairs:
                 raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
@@ -4024,6 +4006,7 @@ def _validate_idempotency(
     yanks: list[dict],
     freezes: list[dict],
     success_day_counts: dict[int, int],
+    accept_seq_counter: int,
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
@@ -4062,6 +4045,58 @@ def _validate_idempotency(
                         legacy_success_day_counts.get(body_day, 0) + 1
                     )
 
+    effective_success_day_counts: dict[int, int] = {}
+    scan_accept_map: dict[int, int | None] = {}
+    for scope in raw.values():
+        if type(scope) is not dict:
+            continue
+        for record in scope.values():
+            if type(record) is not dict:
+                continue
+            path = record.get("path")
+            status = record.get("status")
+            if type(path) is not str or not is_int(status):
+                continue
+            if not _record_is_success(path, status):
+                continue
+            body = record.get("request_body")
+            if type(body) is not dict:
+                continue
+            body_day = body.get("day")
+            if not is_int(body_day) or body_day < 0:
+                continue
+            request_h = record.get("request_highest_day")
+            if (
+                _SCAN_PATH_RE.fullmatch(path) is not None
+                and is_int(request_h)
+                and request_h > body_day
+            ):
+                continue
+            effective_success_day_counts[body_day] = (
+                effective_success_day_counts.get(body_day, 0) + 1
+            )
+    for scope in raw.values():
+        if type(scope) is not dict:
+            continue
+        for record in scope.values():
+            if type(record) is not dict:
+                continue
+            path = record.get("path")
+            status = record.get("status")
+            if type(path) is not str or not _SCAN_PATH_RE.fullmatch(path):
+                continue
+            if status != 200:
+                continue
+            event_seq_value = record.get("scan_event_seq")
+            accept_value = record.get("accept_seq")
+            if is_int(event_seq_value):
+                scan_accept_map[event_seq_value] = (
+                    accept_value if is_int(accept_value) else None
+                )
+
+    accept_records: list[tuple[int, int, int]] = []
+    scan_event_seq_values: list[int] = []
+    legacy_scan_success_count = 0
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
             raise validation_error("state.idempotency caller scope must be a string")
@@ -4099,19 +4134,43 @@ def _validate_idempotency(
                 yank_day_cache,
                 freezes,
                 freeze_day_cache,
-                success_day_counts,
+                effective_success_day_counts,
                 legacy_success_day_counts,
+                scan_accept_map,
             )
             new_scope[key] = record
             path = record["path"]
             body = record["request_body"]
             status = record["status"]
+            if "accept_seq" in record:
+                accept_records.append(
+                    (
+                        record["accept_seq"],
+                        record["request_highest_day"],
+                        body.get("day") if type(body) is dict else None,
+                    )
+                )
+            if (
+                _SCAN_PATH_RE.fullmatch(path) is not None
+                and status == 200
+            ):
+                if "scan_event_seq" in record:
+                    scan_event_seq_values.append(record["scan_event_seq"])
+                else:
+                    legacy_scan_success_count += 1
             if _record_is_success(path, status) and type(body) is dict:
                 body_day = body.get("day")
                 if is_int(body_day) and body_day >= 0:
-                    success_contexts_by_day.setdefault(body_day, []).append(
-                        record["request_highest_day"]
-                    )
+                    request_h = record["request_highest_day"]
+                    if (
+                        _SCAN_PATH_RE.fullmatch(path) is not None
+                        and request_h > body_day
+                    ):
+                        pass
+                    else:
+                        success_contexts_by_day.setdefault(body_day, []).append(
+                            request_h
+                        )
             if path == "/tokens" and status == 200:
                 parsed = validate_token_body(body)
                 if parsed["kind"] == "role":
@@ -4217,7 +4276,9 @@ def _validate_idempotency(
                     "day 0 success context must have request_highest_day 0"
                 )
             continue
-        earlier_days = [day for day in success_day_counts if day < success_day]
+        earlier_days = [
+            day for day in effective_success_day_counts if day < success_day
+        ]
         highest_prior_day = max(earlier_days) if earlier_days else 0
         first_count = sum(1 for value in highest_values if value == highest_prior_day)
         later_count = sum(1 for value in highest_values if value == success_day)
@@ -4384,6 +4445,57 @@ def _validate_idempotency(
         raise validation_error("duplicate plan success records")
     if {str(day) for day in plan_success_days} != set(plans.keys()):
         raise validation_error("plans and idempotency success records disagree")
+    if len(set(scan_event_seq_values)) != len(scan_event_seq_values):
+        raise validation_error("duplicate scan_event_seq context values")
+    scan_event_seqs = {scan["event_seq"] for scan in scans}
+    for value in scan_event_seq_values:
+        if value not in scan_event_seqs:
+            raise validation_error(
+                "scan_event_seq context does not identify a recorded scan"
+            )
+    if len(scan_event_seq_values) + legacy_scan_success_count != len(scans):
+        raise validation_error(
+            "scan acceptance context does not cover the scan history"
+        )
+    if len(scan_event_seq_values) + len(
+        [seq for seq in scan_event_seqs if seq not in set(scan_event_seq_values)]
+    ) != len(scans):
+        raise validation_error("scan acceptance context mismatch")
+    if any(
+        scan["event_seq"] not in set(scan_event_seq_values)
+        and legacy_scan_success_count <= 0
+        for scan in scans
+    ):
+        raise validation_error("scan acceptance context mismatch")
+    if accept_records:
+        accept_records.sort(key=lambda item: item[0])
+        if [item[0] for item in accept_records] != list(
+            range(1, len(accept_records) + 1)
+        ):
+            raise validation_error("accept_seq values must be contiguous from 1")
+        if accept_seq_counter != len(accept_records):
+            raise validation_error(
+                "state.accept_seq does not match acceptance records"
+            )
+        current_high = accept_records[0][1]
+        for accept_value, request_h, body_day in accept_records:
+            if request_h != current_high:
+                raise validation_error(
+                    "acceptance request_highest_day chain is inconsistent"
+                )
+            if not is_int(body_day) or body_day < 0:
+                raise validation_error("accepted record is missing a day")
+            if body_day > current_high:
+                current_high = body_day
+        if current_high != highest_day:
+            raise validation_error(
+                "acceptance history does not end at the highest accepted day"
+            )
+    else:
+        if accept_seq_counter != 0:
+            raise validation_error(
+                "state.accept_seq requires acceptance records"
+            )
     return idempotency
 
 
@@ -4399,6 +4511,7 @@ def validate_state(state: Any) -> dict:
         raise validation_error(f"state has invalid fields (missing={missing}, extra={extra})")
 
     highest_day = validate_day(state["highest_day"], "state.highest_day")
+    accept_seq_counter = validate_day(state["accept_seq"], "state.accept_seq")
     if "as_of_floor" in state:
         validate_day(state["as_of_floor"], "state.as_of_floor")
 
@@ -4449,6 +4562,8 @@ def validate_state(state: Any) -> dict:
     if not initialized:
         if highest_day != 0:
             raise validation_error("uninitialized state must have highest_day 0")
+        if accept_seq_counter != 0:
+            raise validation_error("uninitialized state must have accept_seq 0")
         if type(state["plans"]) is not dict or state["plans"] != {}:
             raise validation_error("uninitialized state must have empty plans")
         if (
@@ -4577,6 +4692,7 @@ def validate_state(state: Any) -> dict:
         yanks,
         freezes,
         success_day_counts,
+        accept_seq_counter,
     )
     legacy_actual = sorted(
         [caller_key, key]
@@ -5031,6 +5147,7 @@ class StateStore:
                 "advisories",
                 "scans",
                 "changes",
+                "releases",
             ):
                 history_dirty = True
         if summary_dirty:

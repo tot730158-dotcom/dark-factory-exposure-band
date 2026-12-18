@@ -18,6 +18,7 @@ from .plans import frozen_deployments_for_day
 from .requirements import DeploymentRequirementGraph, build_release_catalog
 from .stage3_plans import Stage3PlanSelector
 from .state import StateStore
+from .timeline import ExposureEngine
 from .validation import (
     fix_by_offset,
     validate_advisory_body,
@@ -178,6 +179,7 @@ def _run_idempotent(
     validate_body_with_context: Callable[[Any, Any], dict] | None = None,
     state_action: Callable[[Any, dict, Any, Any], tuple[int, dict]],
     path_check: Callable[[Any], Any] | None = None,
+    max_late_days: int | None = None,
 ):
     state = store.state
     caller = authenticate(state, headers)
@@ -194,7 +196,12 @@ def _run_idempotent(
         return replay[0], json_bytes(replay[1])
     request_highest_day = state["highest_day"]
     day = parsed["day"]
-    if day < request_highest_day:
+    minimum_day = (
+        request_highest_day - max_late_days
+        if max_late_days is not None
+        else request_highest_day
+    )
+    if day < minimum_day:
         return _store_refusal(
             store,
             caller,
@@ -229,6 +236,8 @@ def _run_idempotent(
                 extra.get("unreleased_pairs"),
             )
         raise
+    accept_seq = state["accept_seq"] + 1
+    tx.set(["accept_seq"], accept_seq)
     record = {
         "path": path,
         "request_body": body,
@@ -242,7 +251,10 @@ def _run_idempotent(
         "plan_exploited_advisories": [],
         "request_yank_count": request_yank_count,
         "request_freeze_count": request_freeze_count,
+        "accept_seq": accept_seq,
     }
+    if _SCAN_PATH_RE_DISPATCH.fullmatch(path) is not None and status == 200:
+        record["scan_event_seq"] = state["scans"][-1]["event_seq"]
     if path == "/plans" and status == 201:
         record["plan_event_seq"] = _next_event_seq(state) - 1
         record["plan_release_count"] = len(state["releases"])
@@ -770,19 +782,22 @@ def _handle_scans(
 
     def state_action(caller, parsed, context, tx):
         day = parsed["day"]
-        released_versions: dict[tuple[str, str], set] = {}
+        request_highest_day = state["highest_day"]
+        was_late = day < request_highest_day
+        released_versions: dict[tuple[str, str], dict] = {}
         for release in state["releases"]:
             eco = release["ecosystem"]
-            released_versions.setdefault((eco, release["package"]), set()).add(
+            released_versions.setdefault((eco, release["package"]), {})[
                 parse_version(eco, release["version"])
-            )
+            ] = release["day"]
         unreleased = []
         for item in parsed["packages"]:
             eco = item["ecosystem"]
             parsed_item_version = parse_version(eco, item["version"])
-            if parsed_item_version not in released_versions.get(
-                (eco, item["package"]), set()
-            ):
+            release_day = released_versions.get((eco, item["package"]), {}).get(
+                parsed_item_version
+            )
+            if release_day is None or release_day > day:
                 unreleased.append(
                     {
                         "ecosystem": eco,
@@ -808,58 +823,7 @@ def _handle_scans(
             ),
             key=lambda item: (item["ecosystem"], item["package"]),
         )
-        running = {
-            (item["ecosystem"], item["package"]): item["version"]
-            for item in new_packages
-        }
-
-        new_hold: dict[str, str] = {}
-        for advisory_id, advisory in state["advisories"].items():
-            if advisory["withdrawn_day"] is not None:
-                continue
-            version = running.get((advisory["ecosystem"], advisory["package"]))
-            if version is not None and version_in_ranges(
-                version, advisory["ranges"], advisory["ecosystem"]
-            ):
-                new_hold[advisory_id] = version
-
-        prefix = f"{deployment_id}/"
-        old_exposures: dict[str, dict] = {}
-        for key, exposure in state["exposures"].items():
-            if key.startswith(prefix):
-                old_exposures[exposure["advisory_id"]] = exposure
-
-        for advisory_id in old_exposures:
-            if advisory_id not in new_hold:
-                tx.delete(["exposures", f"{deployment_id}/{advisory_id}"])
-        graph = DeploymentRequirementGraph(new_packages, state["releases"])
-        for advisory_id, version in new_hold.items():
-            old = old_exposures.get(advisory_id)
-            if old is not None:
-                advisory = state["advisories"][advisory_id]
-                via = graph.via(advisory["ecosystem"], advisory["package"])
-                if old["version"] != version or old.get("via") != via:
-                    updated = dict(old)
-                    updated["version"] = version
-                    updated["via"] = via
-                    tx.set(["exposures", f"{deployment_id}/{advisory_id}"], updated)
-            else:
-                advisory = state["advisories"][advisory_id]
-                exposure = {
-                    "deployment_id": deployment_id,
-                    "advisory_id": advisory_id,
-                    "ecosystem": advisory["ecosystem"],
-                    "opened_day": day,
-                    "fix_by": day + fix_by_offset(advisory["severity"]),
-                    "version": version,
-                    "via": graph.via(advisory["ecosystem"], advisory["package"]),
-                }
-                tx.set(["exposures", f"{deployment_id}/{advisory_id}"], exposure)
-
-        deployment = dict(state["deployments"][deployment_id])
-        deployment["packages"] = new_packages
-        deployment["last_scan_day"] = day
-        tx.set(["deployments", deployment_id], deployment)
+        event_seq = _next_event_seq(state)
         tx.append(
             ["scans"],
             {
@@ -867,9 +831,91 @@ def _handle_scans(
                 "day": day,
                 "packages": [dict(item) for item in new_packages],
                 "source": "direct",
-                "event_seq": _next_event_seq(state),
+                "event_seq": event_seq,
             },
         )
+        current_deployment = state["deployments"][deployment_id]
+        deployment = dict(current_deployment)
+        if (
+            current_deployment["last_scan_day"] is None
+            or day >= current_deployment["last_scan_day"]
+        ):
+            deployment["packages"] = new_packages
+            deployment["last_scan_day"] = day
+            tx.set(["deployments", deployment_id], deployment)
+
+        if was_late:
+            engine = ExposureEngine(
+                state["deployments"],
+                state["advisories"],
+                state["scans"],
+                state["releases"],
+                state["amendments"],
+                state["withdrawals"],
+            )
+            engine.process_all()
+            recomputed = engine.snapshot_exposures(compute_via=True)
+            old_exposures = dict(state["exposures"])
+            for key in old_exposures:
+                if key not in recomputed:
+                    tx.delete(["exposures", key])
+            for key, record in recomputed.items():
+                if old_exposures.get(key) != record:
+                    tx.set(["exposures", key], record)
+        else:
+            running = {
+                (item["ecosystem"], item["package"]): item["version"]
+                for item in new_packages
+            }
+            new_hold: dict[str, str] = {}
+            for advisory_id, advisory in state["advisories"].items():
+                if advisory["withdrawn_day"] is not None:
+                    continue
+                version = running.get((advisory["ecosystem"], advisory["package"]))
+                if version is not None and version_in_ranges(
+                    version, advisory["ranges"], advisory["ecosystem"]
+                ):
+                    new_hold[advisory_id] = version
+            prefix = f"{deployment_id}/"
+            old_exposures: dict[str, dict] = {}
+            for key, exposure in state["exposures"].items():
+                if key.startswith(prefix):
+                    old_exposures[exposure["advisory_id"]] = exposure
+            graph = DeploymentRequirementGraph(
+                new_packages, state["releases"]
+            )
+            for advisory_id in old_exposures:
+                if advisory_id not in new_hold:
+                    tx.delete(["exposures", f"{deployment_id}/{advisory_id}"])
+            for advisory_id, version in new_hold.items():
+                advisory = state["advisories"][advisory_id]
+                via = graph.via(advisory["ecosystem"], advisory["package"])
+                old = old_exposures.get(advisory_id)
+                if old is not None:
+                    updated = dict(old)
+                    updated["version"] = version
+                    updated["via"] = via
+                    updated["fix_by"] = old["opened_day"] + fix_by_offset(
+                        advisory["severity"]
+                    )
+                    if updated != old:
+                        tx.set(
+                            ["exposures", f"{deployment_id}/{advisory_id}"],
+                            updated,
+                        )
+                else:
+                    exposure = {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "ecosystem": advisory["ecosystem"],
+                        "opened_day": day,
+                        "fix_by": day + fix_by_offset(advisory["severity"]),
+                        "version": version,
+                        "via": via,
+                    }
+                    tx.set(
+                        ["exposures", f"{deployment_id}/{advisory_id}"], exposure
+                    )
         tx.accept_day(day, 200)
         return 200, {"deployment": _deployment_view(deployment)}
 
@@ -882,6 +928,7 @@ def _handle_scans(
         validate_body=validate_scan_body,
         path_check=path_check,
         state_action=state_action,
+        max_late_days=14,
     )
 
 

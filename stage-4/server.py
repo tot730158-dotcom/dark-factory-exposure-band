@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exposure Stage 3 HTTP service entry point."""
+"""Exposure Stage 4 HTTP service entry point."""
 
 from __future__ import annotations
 

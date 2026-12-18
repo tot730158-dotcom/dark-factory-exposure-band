@@ -65,6 +65,6 @@ curl -i http://127.0.0.1:8080/dashboard
 
 ## State transfer endpoints
 
-- `GET /_test/export` returns the full self-describing Stage 3 state document.
-- `POST /_test/import` restores a document produced by this service's export or a legacy Stage 1 or Stage 2 export (atomic; invalid or forged documents return `422` and change nothing). After a Stage 2 or Stage 3 takeover, `as_of` earlier than the highest recorded day is `422 validation_failed`.
+- `GET /_test/export` returns the full self-describing Stage 4 state document (`exposure-stage4-export` v5).
+- `POST /_test/import` restores a document produced by this service's export or a legacy Stage 1, Stage 2 or Stage 3 export (atomic; invalid or forged documents return `422` and change nothing). After a Stage 2 or Stage 3 takeover, `as_of` earlier than the highest recorded day is `422 validation_failed`.
 - `POST /_test/reset` replaces all state with the supplied teams/deployments/tokens topology.

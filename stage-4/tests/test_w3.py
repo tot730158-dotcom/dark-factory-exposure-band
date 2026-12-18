@@ -516,12 +516,13 @@ class ScanEndpointTests(W3Base):
         self.assertEqual(st, 409)
         self.assertEqual(replay, first)
         self.assertEqual(self.export()["state"]["scans"], [])
-        # New key with old day is stale_time (stale precedes unknown_release).
+        # Stage 4: day 5 is within the 14-day late window, but x 1.0.0 was not
+        # released yet on day 5, so the scan is still unknown_release.
         st, payload = api_call(
             self.port, "POST", "/deployments/d1/scans", token="scanner-token",
             key="unk-key2", body={"day": 5, "packages": [{"package": "x", "version": "1.0.0"}]},
         )
-        self.assert_error(st, payload, 409, "stale_time")
+        self.assert_error(st, payload, 409, "unknown_release")
         # Same body at day 6 succeeds.
         st, payload = api_call(
             self.port, "POST", "/deployments/d1/scans", token="scanner-token",
@@ -1147,12 +1148,19 @@ class PersistenceAndImportTests(W3Base):
         self.assertEqual(view["last_scan_day"], 7)
         self.assertEqual(view["criticality"], 5)
         self.assertEqual(view["windows"], [1, 4])
-        # Stale check after import uses restored highest day 7.
+        # Stage 4: a day-6 scan is within the 14-day late window after import;
+        # it is accepted late without displacing the later day-7 scan.
         st, payload = api_call(
             fresh.port, "POST", "/deployments/d1/scans", token="scanner-new", key="stale-post-import",
             body={"day": 6, "packages": []},
         )
-        self.assert_error(st, payload, 409, "stale_time")
+        self.assertEqual(st, 200, payload)
+        late_view = json.loads(payload)["deployment"]
+        self.assertEqual(late_view["last_scan_day"], 7)
+        self.assertEqual(
+            late_view["packages"],
+            [{"ecosystem": "plain", "package": "p", "version": "1.1.0"}],
+        )
 
     def test_forged_imports_rejected_atomically(self):
         self.build_populated()

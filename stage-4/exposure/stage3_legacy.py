@@ -161,6 +161,7 @@ def convert_stage3_document(doc: Any) -> dict:
     _validate_raw_structure(raw)
 
     state = _clone(raw)
+    state["accept_seq"] = 0
     state["amendments"] = []
     state["withdrawals"] = []
     for advisory in state["advisories"].values():

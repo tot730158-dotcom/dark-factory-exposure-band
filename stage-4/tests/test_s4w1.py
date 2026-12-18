@@ -1178,6 +1178,7 @@ class PersistenceAndExportTests(Base):
         doc = json.loads(self.store.export_bytes())
         # Downgrade the native state to a stage-3 export document.
         old_state = copy.deepcopy(doc["state"])
+        old_state.pop("accept_seq")
         old_state.pop("amendments")
         old_state.pop("withdrawals")
         for advisory in old_state["advisories"].values():
@@ -1189,6 +1190,8 @@ class PersistenceAndExportTests(Base):
         for scope in old_state["idempotency"].values():
             for record in scope.values():
                 record.pop("legacy_stage3", None)
+                record.pop("accept_seq", None)
+                record.pop("scan_event_seq", None)
                 if record["path"] == "/advisories" and record["status"] == 201:
                     record["response_body"]["advisory"].pop("amended_day")
                     record["response_body"]["advisory"].pop("withdrawn_day")
