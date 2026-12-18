@@ -403,6 +403,7 @@ def _validate_idempotency_record(
     releases: list[dict],
     advisories: dict[str, dict],
     used_tokens: set[str],
+    highest_day: int,
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(record, _IDEMPOTENCY_RECORD_KEYS, field=field)
@@ -446,6 +447,8 @@ def _validate_idempotency_record(
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "token_taken"):
                 raise validation_error(f"{field} 409 response code is invalid for /tokens")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "token_taken":
                 if parsed["kind"] == "team" and parsed["team_id"] not in teams:
                     raise validation_error(f"{field} token_taken record has unknown team")
@@ -480,6 +483,8 @@ def _validate_idempotency_record(
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_released"):
                 raise validation_error(f"{field} 409 response code is invalid for /releases")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "already_released" and not any(
                 r["package"] == parsed["package"] and r["version"] == parsed["version"]
                 for r in releases
@@ -520,6 +525,8 @@ def _validate_idempotency_record(
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_exists"):
                 raise validation_error(f"{field} 409 response code is invalid for /advisories")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "already_exists" and parsed["advisory_id"] not in advisories:
                 raise validation_error(f"{field} already_exists record has no matching advisory")
         return
@@ -544,6 +551,8 @@ def _validate_idempotency_record(
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_exploited"):
                 raise validation_error(f"{field} 409 response code is invalid for exploited")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "already_exploited" and advisories[path_id]["exploited_day"] is None:
                 raise validation_error(f"{field} already_exploited record has no exploited advisory")
         return
@@ -558,6 +567,7 @@ def _validate_idempotency(
     advisories: dict[str, dict],
     token_changes: list[dict],
     used_tokens: set[str],
+    highest_day: int,
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
@@ -585,7 +595,7 @@ def _validate_idempotency(
             if type(key) is not str or not (1 <= len(key) <= 200):
                 raise validation_error("state.idempotency keys must be strings of 1 to 200 characters")
             _validate_idempotency_record(
-                caller_key, key, record, teams, releases, advisories, used_tokens
+                caller_key, key, record, teams, releases, advisories, used_tokens, highest_day
             )
             new_scope[key] = record
             path = record["path"]
@@ -710,6 +720,8 @@ def validate_state(state: Any) -> dict:
         raise validation_error("state.plans must be an empty object in this format")
 
     if not initialized:
+        if highest_day != 0:
+            raise validation_error("uninitialized state must have highest_day 0")
         if teams or deployments_raw or releases or advisories:
             raise validation_error("uninitialized state must not contain teams, deployments, releases or advisories")
         if type(state["used_tokens"]) is not list or state["used_tokens"] != []:
@@ -723,8 +735,19 @@ def validate_state(state: Any) -> dict:
     token_changes, used_list, used_set = _validate_token_changes(
         state["token_changes"], teams, role_tokens, highest_day, state["used_tokens"]
     )
+    max_recorded_day = 0
+    for release in releases:
+        max_recorded_day = max(max_recorded_day, release["day"])
+    for advisory in advisories.values():
+        max_recorded_day = max(max_recorded_day, advisory["published_day"])
+        if advisory["exploited_day"] is not None:
+            max_recorded_day = max(max_recorded_day, advisory["exploited_day"])
+    for change in token_changes:
+        max_recorded_day = max(max_recorded_day, change["day"])
+    if highest_day != max_recorded_day:
+        raise validation_error("state.highest_day does not match the highest recorded day")
     idempotency = _validate_idempotency(
-        state["idempotency"], teams, releases, advisories, token_changes, used_set
+        state["idempotency"], teams, releases, advisories, token_changes, used_set, highest_day
     )
 
     state["token_changes"] = token_changes

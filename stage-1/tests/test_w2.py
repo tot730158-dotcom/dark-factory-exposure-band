@@ -1064,6 +1064,56 @@ class StateTransferAndConcurrencyTests(W2Base):
                                    body={"team_id": "nope", "token": "tnew", "day": 8})
         self.assert_error(status, payload, 404, "not_found")
 
+    def test_highest_day_and_stale_refusal_import_consistency(self):
+        status, _ = api_call(self.port, "POST", "/releases", token="feed-token",
+                             key="r1", body={"package": "p", "version": "1.0.0", "day": 5})
+        self.assertEqual(status, 201)
+        status, _ = api_call(self.port, "POST", "/releases", token="feed-token",
+                             key="k2", body={"package": "q", "version": "1.0.0", "day": 4})
+        self.assertEqual(status, 409)
+        doc = self.export()
+        self.assertEqual(doc["state"]["highest_day"], 5)
+
+        target = self.start_server()
+        status, payload = api_call(target.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(status, 204, payload)
+        baseline = self.export_raw(target)
+
+        # highest_day must equal the max recorded day.
+        state = copy.deepcopy(doc["state"])
+        state["highest_day"] = 99
+        status, payload = api_call(target.port, "POST", "/_test/import",
+                                   body=recompute_checksum(state))
+        self.assert_422(status, payload)
+        self.assertEqual(self.export_raw(target), baseline)
+
+        # A stale_time refusal must have request day strictly below highest_day.
+        for bad_day in [5, 6, 500]:
+            state = copy.deepcopy(doc["state"])
+            state["idempotency"]["feed"]["k2"]["request_body"]["day"] = bad_day
+            status, payload = api_call(target.port, "POST", "/_test/import",
+                                       body=recompute_checksum(state))
+            self.assert_422(status, payload)
+            self.assertEqual(self.export_raw(target), baseline)
+
+        # The valid document still imports and behaves from highest day 5.
+        fresh = self.start_server()
+        status, payload = api_call(fresh.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(status, 204, payload)
+        status, payload = api_call(fresh.port, "POST", "/releases", token="feed-token",
+                                   key="r6", body={"package": "z", "version": "1.0.0", "day": 6})
+        self.assertEqual(status, 201, payload)
+
+        # Uninitialized fresh state must have highest_day 0.
+        empty_server = self.start_server()
+        empty_doc = self.export(empty_server)
+        empty_state = copy.deepcopy(empty_doc["state"])
+        empty_state["highest_day"] = 1
+        status, payload = api_call(target.port, "POST", "/_test/import",
+                                   body=recompute_checksum(empty_state))
+        self.assert_422(status, payload)
+        self.assertEqual(self.export_raw(target), baseline)
+
     def test_reset_clears_extended_state(self):
         self.populate()
         status, _ = api_call(self.port, "POST", "/_test/reset", body=reset_body(
