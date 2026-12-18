@@ -443,6 +443,7 @@ class Stage3PlanSelector:
                 if candidate is not None:
                     apply_upgrades([candidate])
                     added = True
+                    break
             if added:
                 continue
             set_choice = self._find_set(

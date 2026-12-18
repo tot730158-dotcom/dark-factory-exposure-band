@@ -104,6 +104,7 @@ class DeploymentRequirementGraph:
             release_catalog = build_release_catalog(releases or [])
         self._catalog = release_catalog
         self._cache: dict[str, tuple[dict[str, str], dict[str, set[str]], set[str]]] = {}
+        self._has_edges: dict[str, bool] = {}
 
     def _graph(
         self, ecosystem: str
@@ -137,6 +138,7 @@ class DeploymentRequirementGraph:
         }
         result = (running, edges, top_level)
         self._cache[ecosystem] = result
+        self._has_edges[ecosystem] = any(edges.values())
         return result
 
     def top_level(self, ecosystem: str) -> set[str]:
@@ -146,7 +148,7 @@ class DeploymentRequirementGraph:
         running, edges, top_level = self._graph(ecosystem)
         if package not in running:
             return []
-        if not edges:
+        if not self._has_edges.get(ecosystem):
             return [package]
         reverse: dict[str, set[str]] = {}
         for source, targets in edges.items():

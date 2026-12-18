@@ -2844,14 +2844,32 @@ def _validate_idempotency_record(
     if path == "/releases":
         if caller_key != "feed":
             raise validation_error(f"{field}.path /releases is only reachable by feed")
+        legacy_stage2 = record.get("legacy_stage2") is True
+        if legacy_stage2 and type(request_body) is dict and "requires" in request_body:
+            raise validation_error(
+                f"{field}.request_body legacy stage-2 record must not carry requires"
+            )
         parsed = validate_release_body(request_body)
         if status not in (201, 409):
             raise validation_error(f"{field}.status is invalid for /releases")
         if status == 201:
+            raw_release = (
+                response_body.get("release")
+                if type(response_body) is dict
+                else None
+            )
+            if (
+                legacy_stage2
+                and type(raw_release) is dict
+                and "requires" in raw_release
+            ):
+                raise validation_error(
+                    f"{field}.response_body legacy stage-2 release must not carry requires"
+                )
             rel = _validate_release_response(
                 response_body,
                 f"{field}.response_body",
-                allow_missing_requires=record.get("legacy_stage2") is True,
+                allow_missing_requires=legacy_stage2,
             )
             if (
                 rel["ecosystem"] != parsed["ecosystem"]
@@ -3910,6 +3928,10 @@ def validate_state(state: Any) -> dict:
             )
         legacy_max_day = 0
         for record in legacy_stage2_records:
+            if record["request_highest_day"] > floor:
+                raise validation_error(
+                    "legacy stage-2 record request day exceeds state.as_of_floor"
+                )
             stack = [record]
             while stack:
                 current = stack.pop()
@@ -4264,8 +4286,8 @@ class StateStore:
         }
         self._append_journal_entry(entry)
         self.seq += 1
-        self._summary_cache = None
-        self._history_index = None
+        summary_dirty = False
+        history_dirty = False
         for op in tx.ops:
             if not isinstance(op, dict) or not op.get("path"):
                 continue
@@ -4281,6 +4303,25 @@ class StateStore:
                 "freezes",
             ):
                 self._plan_candidates_cache = None
+            if collection in (
+                "deployments",
+                "exposures",
+                "advisories",
+                "highest_day",
+            ):
+                summary_dirty = True
+            if collection in (
+                "deployments",
+                "exposures",
+                "advisories",
+                "scans",
+                "changes",
+            ):
+                history_dirty = True
+        if summary_dirty:
+            self._summary_cache = None
+        if history_dirty:
+            self._history_index = None
 
     def get_plan_candidates(self, builder):
         if self._plan_candidates_cache is None:
