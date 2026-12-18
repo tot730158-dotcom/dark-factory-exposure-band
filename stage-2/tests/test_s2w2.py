@@ -886,6 +886,38 @@ class PlanSelectionEquivalenceTests(unittest.TestCase):
                     )
 
 
+class PlainSelectionScaleRegressionTests(unittest.TestCase):
+    def test_plain_54k_candidates_180_plans_stay_fast(self):
+        candidates = []
+        closing = ((parse_version("plain", "2.0.0"), "2.0.0"),)
+        for dep_index in range(300):
+            dep = f"d{dep_index:03d}"
+            for package_index in range(30):
+                pkg = f"pkg{(dep_index * 3 + package_index) % 100:03d}"
+                for advisory_index in range(6):
+                    candidates.append(
+                        (
+                            dep,
+                            f"A{pkg}-{advisory_index}",
+                            "plain",
+                            pkg,
+                            closing,
+                            90 - advisory_index * 10,
+                            0,
+                            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6),
+                        )
+                    )
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        self.assertEqual(len(candidates), 54000)
+        index = PlanCandidateIndex(candidates)
+        started = time.perf_counter()
+        for day in range(180):
+            upgrades = index.select(day, 4)
+            self.assertLessEqual(len(upgrades), 4)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 5.0, f"180 plain selections took {elapsed:.3f}s")
+
+
 class MaxVolumePerfTest(unittest.TestCase):
     def test_54k_exposure_180_plan_import(self):
         with tempfile.TemporaryDirectory() as data_dir:
