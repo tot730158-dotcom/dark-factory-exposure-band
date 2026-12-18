@@ -13,6 +13,21 @@ from typing import Any
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
 from .plans import PlanCandidateIndex, build_candidate_index, compute_plan_upgrades
+from .stage1 import (
+    STAGE1_FORMAT,
+    convert_stage1_document,
+    legacy_advisory_view,
+    legacy_plan_view,
+    validate_legacy_advisory_response,
+    validate_legacy_release_response,
+    validate_stage1_advisory_body,
+    validate_stage1_change_body,
+    validate_stage1_exploited_body,
+    validate_stage1_plan_body,
+    validate_stage1_release_body,
+    validate_stage1_scan_body,
+    validate_stage1_token_body,
+)
 from .validation import (
     fix_by_offset,
     is_int,
@@ -120,6 +135,8 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "request_yank_count",
     "request_freeze_count",
 )
+_IDEMPOTENCY_OPTIONAL_KEYS = ("legacy_stage1",)
+_STATE_OPTIONAL_KEYS = ("legacy_stage1_keys",)
 
 
 def _build_release_catalog(releases: list[dict]) -> dict[tuple[str, str], dict]:
@@ -1414,6 +1431,611 @@ def _validate_change_response_history(
             raise validation_error("change response packages do not match any scan that day")
 
 
+def _validate_legacy_deployment_response(
+    response_body: Any,
+    field: str,
+    deployment_id: str,
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    highest_day: int,
+) -> tuple[dict, list[dict], list[dict], int | None]:
+    require_object(response_body, ("deployment",), field=field)
+    view = response_body["deployment"]
+    require_object(
+        view,
+        (
+            "deployment_id",
+            "team_id",
+            "criticality",
+            "windows",
+            "packages",
+            "last_scan_day",
+        ),
+        field=f"{field}.deployment",
+    )
+    if validate_id(view["deployment_id"], f"{field}.deployment.deployment_id") != deployment_id:
+        raise validation_error(f"{field} deployment_id does not match path")
+    team_id = validate_id(view["team_id"], f"{field}.deployment.team_id")
+    if team_id != deployments[deployment_id]["team_id"]:
+        raise validation_error(f"{field} team_id does not match deployment")
+    validate_criticality(view["criticality"], f"{field}.deployment.criticality")
+    validate_windows(view["windows"], f"{field}.deployment.windows")
+    raw_packages = view["packages"]
+    if type(raw_packages) is not list:
+        raise validation_error(f"{field}.deployment.packages must be a list")
+    legacy_packages = []
+    converted_packages = []
+    seen = set()
+    for index, item in enumerate(raw_packages):
+        sub = f"{field}.deployment.packages[{index}]"
+        require_object(item, ("package", "version"), field=sub)
+        package = validate_package(item["package"], f"{sub}.package")
+        version = validate_version(item["version"], "plain", f"{sub}.version")
+        if package in seen:
+            raise validation_error(
+                f"{field}.deployment.packages has duplicate package {package}"
+            )
+        seen.add(package)
+        if _find_release(release_catalog, "plain", package, version) is None:
+            raise validation_error(
+                f"{sub} references an unreleased package version"
+            )
+        legacy_packages.append({"package": package, "version": version})
+        converted_packages.append(
+            {"ecosystem": "plain", "package": package, "version": version}
+        )
+    ordering = [item["package"] for item in legacy_packages]
+    if ordering != sorted(ordering):
+        raise validation_error(
+            f"{field}.deployment.packages must be sorted by package"
+        )
+    last_scan_day = view["last_scan_day"]
+    if last_scan_day is not None:
+        last_scan_day = validate_day(
+            last_scan_day, f"{field}.deployment.last_scan_day"
+        )
+        if last_scan_day > highest_day:
+            raise validation_error(
+                f"{field}.deployment.last_scan_day exceeds highest_day"
+            )
+    if last_scan_day is None and legacy_packages:
+        raise validation_error(
+            f"{field}.deployment has packages with null last_scan_day"
+        )
+    return view, legacy_packages, converted_packages, last_scan_day
+
+
+def _validate_legacy_plan_response(response_body: Any, field: str) -> dict:
+    require_object(response_body, ("plan",), field=field)
+    plan = response_body["plan"]
+    require_object(plan, ("day", "slots", "upgrades"), field=f"{field}.plan")
+    day = validate_day(plan["day"], f"{field}.plan.day")
+    slots = validate_int_range(plan["slots"], 0, 1000, f"{field}.plan.slots")
+    raw_upgrades = plan["upgrades"]
+    if type(raw_upgrades) is not list:
+        raise validation_error(f"{field}.plan.upgrades must be a list")
+    upgrades = []
+    for index, upgrade in enumerate(raw_upgrades):
+        sub = f"{field}.plan.upgrades[{index}]"
+        require_object(
+            upgrade, ("deployment_id", "package", "version"), field=sub
+        )
+        upgrades.append(
+            {
+                "deployment_id": validate_id(
+                    upgrade["deployment_id"], f"{sub}.deployment_id"
+                ),
+                "package": validate_package(upgrade["package"], f"{sub}.package"),
+                "version": validate_version(
+                    upgrade["version"], "plain", f"{sub}.version"
+                ),
+            }
+        )
+    return {"day": day, "slots": slots, "upgrades": upgrades}
+
+
+def _validate_legacy_idempotency_record(
+    field: str,
+    caller_key: str,
+    path: str,
+    request_body: Any,
+    status: int,
+    response_body: Any,
+    unreleased_pairs: list,
+    plan_event_seq: int,
+    plan_release_count: int,
+    plan_change_count: int,
+    plan_exploited: Any,
+    request_highest_day: int,
+    teams: dict[str, dict],
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    releases: list[dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    changes: list[dict],
+    plans: dict[str, dict],
+    used_tokens: set[str],
+    highest_day: int,
+) -> None:
+    exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
+    scan_match = _SCAN_PATH_RE.fullmatch(path)
+    change_match = _CHANGE_PATH_RE.fullmatch(path)
+
+    if path == "/tokens":
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path /tokens is only reachable by ops")
+        parsed = validate_stage1_token_body(request_body)
+        if status not in (200, 404, 409):
+            raise validation_error(f"{field}.status is invalid for /tokens")
+        if status == 200:
+            require_object(response_body, ("token",), field=f"{field}.response_body")
+            token_obj = response_body["token"]
+            if parsed["kind"] == "role":
+                require_object(
+                    token_obj, ("role", "day"), field=f"{field}.response_body.token"
+                )
+                if (
+                    type(token_obj["role"]) is not str
+                    or token_obj["role"] != parsed["role"]
+                ):
+                    raise validation_error(
+                        f"{field} token response does not match request"
+                    )
+                if (
+                    validate_day(
+                        token_obj["day"], f"{field}.response_body.token.day"
+                    )
+                    != parsed["day"]
+                ):
+                    raise validation_error(
+                        f"{field} token response does not match request"
+                    )
+            else:
+                require_object(
+                    token_obj,
+                    ("team_id", "day"),
+                    field=f"{field}.response_body.token",
+                )
+                if (
+                    validate_id(
+                        token_obj["team_id"],
+                        f"{field}.response_body.token.team_id",
+                    )
+                    != parsed["team_id"]
+                ):
+                    raise validation_error(
+                        f"{field} token response does not match request"
+                    )
+                if (
+                    validate_day(
+                        token_obj["day"], f"{field}.response_body.token.day"
+                    )
+                    != parsed["day"]
+                ):
+                    raise validation_error(
+                        f"{field} token response does not match request"
+                    )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        elif status == 404:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "not_found":
+                raise validation_error(f"{field} 404 response code must be not_found")
+            if parsed["kind"] != "team" or parsed["team_id"] in teams:
+                raise validation_error(
+                    f"{field} 404 /tokens record is inconsistent with teams"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "token_taken"):
+                raise validation_error(f"{field} 409 response code is invalid for /tokens")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if code == "token_taken":
+                if parsed["kind"] == "team" and parsed["team_id"] not in teams:
+                    raise validation_error(
+                        f"{field} token_taken record has unknown team"
+                    )
+                if parsed["token"] not in used_tokens:
+                    raise validation_error(
+                        f"{field} token_taken record token is not in used_tokens"
+                    )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /tokens")
+        return
+
+    if path == "/releases":
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path /releases is only reachable by feed")
+        parsed = validate_stage1_release_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /releases")
+        if status == 201:
+            rel = validate_legacy_release_response(
+                response_body, f"{field}.response_body"
+            )
+            if (
+                rel["package"] != parsed["package"]
+                or rel["version"] != parsed["version"]
+                or rel["day"] != parsed["day"]
+            ):
+                raise validation_error(f"{field} release response does not match request")
+            if not any(
+                r["ecosystem"] == "plain"
+                and r["package"] == parsed["package"]
+                and r["version"] == parsed["version"]
+                and r["day"] == parsed["day"]
+                for r in releases
+            ):
+                raise validation_error(
+                    f"{field} release success record has no matching release"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_released"):
+                raise validation_error(f"{field} 409 response code is invalid for /releases")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if code == "already_released" and _find_release(
+                release_catalog,
+                "plain",
+                parsed["package"],
+                parsed["version"],
+            ) is None:
+                raise validation_error(
+                    f"{field} already_released record has no matching release"
+                )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /releases")
+        return
+
+    if path == "/advisories":
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path /advisories is only reachable by feed")
+        parsed = validate_stage1_advisory_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /advisories")
+        if status == 201:
+            advisory = validate_legacy_advisory_response(
+                response_body, f"{field}.response_body"
+            )
+            if (
+                advisory["advisory_id"] != parsed["advisory_id"]
+                or advisory["package"] != parsed["package"]
+                or advisory["ranges"] != parsed["ranges"]
+                or advisory["severity"] != parsed["severity"]
+                or advisory["likelihood"] != parsed["likelihood"]
+                or advisory["published_day"] != parsed["day"]
+                or advisory["exploited_day"] is not None
+            ):
+                raise validation_error(
+                    f"{field} advisory response does not match request"
+                )
+            current = advisories.get(parsed["advisory_id"])
+            if current is None:
+                raise validation_error(
+                    f"{field} advisory success record has no advisory"
+                )
+            if (
+                current["ecosystem"] != "plain"
+                or current["package"] != parsed["package"]
+                or current["ranges"] != parsed["ranges"]
+                or current["severity"] != parsed["severity"]
+                or current["likelihood"] != parsed["likelihood"]
+                or current["published_day"] != parsed["day"]
+            ):
+                raise validation_error(
+                    f"{field} advisory success record disagrees with advisory state"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_exists"):
+                raise validation_error(f"{field} 409 response code is invalid for /advisories")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if code == "already_exists" and parsed["advisory_id"] not in advisories:
+                raise validation_error(
+                    f"{field} already_exists record has no matching advisory"
+                )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        if unreleased_pairs:
+            raise validation_error(
+                f"{field}.unreleased_pairs must be empty for /advisories"
+            )
+        return
+
+    if exploited_match:
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path exploited is only reachable by feed")
+        path_id = validate_id(exploited_match.group(1), f"{field}.path advisory_id")
+        if path_id not in advisories:
+            raise validation_error(f"{field}.path references unknown advisory")
+        parsed = validate_stage1_exploited_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for exploited")
+        if status == 200:
+            advisory = validate_legacy_advisory_response(
+                response_body, f"{field}.response_body"
+            )
+            current = advisories[path_id]
+            if current["exploited_day"] != parsed["day"]:
+                raise validation_error(
+                    f"{field} exploited success record day does not match state"
+                )
+            if advisory != legacy_advisory_view(current):
+                raise validation_error(
+                    f"{field} exploited response does not match advisory state"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_exploited"):
+                raise validation_error(f"{field} 409 response code is invalid for exploited")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if (
+                code == "already_exploited"
+                and advisories[path_id]["exploited_day"] is None
+            ):
+                raise validation_error(
+                    f"{field} already_exploited record has no exploited advisory"
+                )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        if unreleased_pairs:
+            raise validation_error(
+                f"{field}.unreleased_pairs must be empty for exploited"
+            )
+        return
+
+    if scan_match:
+        if caller_key != "scanner":
+            raise validation_error(f"{field}.path scans is only reachable by scanner")
+        deployment_id = validate_id(scan_match.group(1), f"{field}.path deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.path references unknown deployment")
+        parsed = validate_stage1_scan_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for scans")
+        if status == 200:
+            view, legacy_packages, converted_packages, last_scan_day = (
+                _validate_legacy_deployment_response(
+                    response_body,
+                    f"{field}.response_body",
+                    deployment_id,
+                    deployments,
+                    release_catalog,
+                    highest_day,
+                )
+            )
+            expected_packages = sorted(
+                parsed["packages"], key=lambda item: item["package"]
+            )
+            if legacy_packages != expected_packages:
+                raise validation_error(
+                    f"{field} scan response packages do not match request"
+                )
+            if last_scan_day != parsed["day"]:
+                raise validation_error(
+                    f"{field} scan response last_scan_day does not match request"
+                )
+            _validate_scan_response_history(
+                view,
+                converted_packages,
+                last_scan_day,
+                parsed["day"],
+                deployment_id,
+                deployments,
+                changes,
+            )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(
+                    f"{field}.unreleased_pairs must be empty for successful scans"
+                )
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "unknown_release"):
+                raise validation_error(f"{field} 409 response code is invalid for scans")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+            if code == "stale_time":
+                if unreleased_pairs:
+                    raise validation_error(
+                        f"{field}.unreleased_pairs must be empty for stale_time"
+                    )
+            else:
+                if not unreleased_pairs:
+                    raise validation_error(
+                        f"{field} unknown_release refusal needs unreleased_pairs"
+                    )
+                request_map = {
+                    item["package"]: item["version"] for item in parsed["packages"]
+                }
+                seen_unreleased = set()
+                for index, pair in enumerate(unreleased_pairs):
+                    sub = f"{field}.unreleased_pairs[{index}]"
+                    require_object(
+                        pair, ("ecosystem", "package", "version"), field=sub
+                    )
+                    eco = validate_ecosystem(pair["ecosystem"], f"{sub}.ecosystem")
+                    pkg = validate_package(pair["package"], f"{sub}.package")
+                    ver = validate_version(pair["version"], eco, f"{sub}.version")
+                    if eco != "plain":
+                        raise validation_error(
+                            f"{sub} legacy unreleased pair must be plain"
+                        )
+                    if pkg in seen_unreleased:
+                        raise validation_error(
+                            f"{field}.unreleased_pairs has duplicate package"
+                        )
+                    seen_unreleased.add(pkg)
+                    if request_map.get(pkg) != ver:
+                        raise validation_error(
+                            f"{sub} is not one of the request's package versions"
+                        )
+                    release = _find_release(release_catalog, eco, pkg, ver)
+                    release_day = release["day"] if release is not None else None
+                    if release_day is not None and release_day < request_highest_day:
+                        raise validation_error(
+                            f"{sub} was already released before this request could fail"
+                        )
+        return
+
+    if change_match:
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path changes is only reachable by ops")
+        deployment_id = validate_id(change_match.group(1), f"{field}.path deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.path references unknown deployment")
+        parsed = validate_stage1_change_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for changes")
+        if status == 200:
+            view, legacy_packages, converted_packages, last_scan_day = (
+                _validate_legacy_deployment_response(
+                    response_body,
+                    f"{field}.response_body",
+                    deployment_id,
+                    deployments,
+                    release_catalog,
+                    highest_day,
+                )
+            )
+            if (
+                parsed["criticality"] is not None
+                and view["criticality"] != parsed["criticality"]
+            ):
+                raise validation_error(
+                    f"{field} change response criticality does not match request"
+                )
+            if (
+                parsed["windows"] is not None
+                and view["windows"] != parsed["windows"]
+            ):
+                raise validation_error(
+                    f"{field} change response windows do not match request"
+                )
+            _validate_change_response_history(
+                converted_packages, last_scan_day, parsed["day"], deployment_id, scans
+            )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(
+                    f"{field}.unreleased_pairs must be empty for changes"
+                )
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "stale_time":
+                raise validation_error(f"{field} 409 response code is invalid for changes")
+            if not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, True, field)
+            if unreleased_pairs:
+                raise validation_error(
+                    f"{field}.unreleased_pairs must be empty for changes"
+                )
+        return
+
+    if path == "/plans":
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path /plans is only reachable by ops")
+        parsed = validate_stage1_plan_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /plans")
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /plans")
+        if status == 201:
+            plan = _validate_legacy_plan_response(
+                response_body, f"{field}.response_body"
+            )
+            seen_exploited = set()
+            last_exploited = None
+            for advisory_id in plan_exploited:
+                if type(advisory_id) is not str:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories entries must be strings"
+                    )
+                validate_id(advisory_id, f"{field}.plan_exploited_advisories")
+                if advisory_id in seen_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be unique"
+                    )
+                if last_exploited is not None and advisory_id < last_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be sorted"
+                    )
+                seen_exploited.add(advisory_id)
+                last_exploited = advisory_id
+                advisory = advisories.get(advisory_id)
+                if advisory is None or advisory["exploited_day"] is None:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories references an unexploited advisory"
+                    )
+            expected_plan = plans.get(str(parsed["day"]))
+            if expected_plan is None:
+                raise validation_error(f"{field} plan success record has no matching plan")
+            if plan != legacy_plan_view(expected_plan):
+                raise validation_error(f"{field} plan response does not match stored plan")
+            if parsed["slots"] != expected_plan["slots"]:
+                raise validation_error(f"{field} plan request slots do not match stored plan")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            if (
+                plan_event_seq
+                or plan_release_count
+                or plan_change_count
+                or plan_exploited
+            ):
+                raise validation_error(
+                    f"{field} plan refusal context fields must be zero"
+                )
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_planned"):
+                raise validation_error(f"{field} 409 response code is invalid for /plans")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            if code == "already_planned" and str(parsed["day"]) not in plans:
+                raise validation_error(
+                    f"{field} already_planned record has no matching plan"
+                )
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        return
+
+    raise validation_error(f"{field}.path is not a supported stage-1 idempotent endpoint")
+
+
 def _validate_idempotency_record(
     caller_key: str,
     scope_key: str,
@@ -1434,7 +2056,12 @@ def _validate_idempotency_record(
     freeze_day_cache: dict,
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
-    require_object(record, _IDEMPOTENCY_RECORD_KEYS, field=field)
+    require_object(
+        record,
+        _IDEMPOTENCY_RECORD_KEYS,
+        _IDEMPOTENCY_OPTIONAL_KEYS,
+        field=field,
+    )
     path = record["path"]
     if type(path) is not str:
         raise validation_error(f"{field}.path must be a string")
@@ -1495,6 +2122,35 @@ def _validate_idempotency_record(
         plan_event_seq or plan_release_count or plan_change_count or plan_exploited
     ):
         raise validation_error(f"{field} plan context fields must be zero for this path")
+
+    if "legacy_stage1" in record:
+        if record["legacy_stage1"] is not True:
+            raise validation_error(f"{field}.legacy_stage1 must be true when present")
+        _validate_legacy_idempotency_record(
+            field,
+            caller_key,
+            path,
+            request_body,
+            status,
+            response_body,
+            unreleased_pairs,
+            plan_event_seq,
+            plan_release_count,
+            plan_change_count,
+            plan_exploited,
+            request_highest_day,
+            teams,
+            deployments,
+            release_catalog,
+            releases,
+            advisories,
+            scans,
+            changes,
+            plans,
+            used_tokens,
+            highest_day,
+        )
+        return
 
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
@@ -2344,9 +3000,12 @@ def _validate_idempotency(
 def validate_state(state: Any) -> dict:
     if type(state) is not dict:
         raise validation_error("state must be an object")
-    if set(state.keys()) != set(STATE_KEYS):
-        missing = sorted(set(STATE_KEYS) - set(state.keys()))
-        extra = sorted(set(state.keys()) - set(STATE_KEYS))
+    required_keys = set(STATE_KEYS)
+    allowed_keys = required_keys | set(_STATE_OPTIONAL_KEYS)
+    state_keys = set(state.keys())
+    if not required_keys <= state_keys or not state_keys <= allowed_keys:
+        missing = sorted(required_keys - state_keys)
+        extra = sorted(state_keys - allowed_keys)
         raise validation_error(f"state has invalid fields (missing={missing}, extra={extra})")
 
     highest_day = validate_day(state["highest_day"], "state.highest_day")
@@ -2473,6 +3132,42 @@ def validate_state(state: Any) -> dict:
         yanks,
         freezes,
     )
+    legacy_actual = sorted(
+        [caller_key, key]
+        for caller_key, scope in idempotency.items()
+        for key, record in scope.items()
+        if record.get("legacy_stage1") is True
+    )
+    if "legacy_stage1_keys" in state:
+        raw_legacy_keys = state["legacy_stage1_keys"]
+        if type(raw_legacy_keys) is not list:
+            raise validation_error("state.legacy_stage1_keys must be a list")
+        listed_legacy = []
+        for index, item in enumerate(raw_legacy_keys):
+            field = f"state.legacy_stage1_keys[{index}]"
+            if (
+                type(item) is not list
+                or len(item) != 2
+                or type(item[0]) is not str
+                or type(item[1]) is not str
+            ):
+                raise validation_error(
+                    f"{field} must be a [caller, key] pair of strings"
+                )
+            listed_legacy.append([item[0], item[1]])
+        if len({tuple(item) for item in listed_legacy}) != len(listed_legacy):
+            raise validation_error("state.legacy_stage1_keys contains duplicates")
+        if listed_legacy != sorted(listed_legacy):
+            raise validation_error("state.legacy_stage1_keys must be sorted")
+        if listed_legacy != legacy_actual:
+            raise validation_error(
+                "state.legacy_stage1_keys does not match legacy idempotency records"
+            )
+    elif legacy_actual:
+        raise validation_error(
+            "legacy idempotency records require state.legacy_stage1_keys"
+        )
+
     plan_contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]] = {}
     for scope in idempotency.values():
         for record in scope.values():
@@ -2513,6 +3208,8 @@ def validate_state(state: Any) -> dict:
 
 
 def validate_export_document(doc: Any) -> dict:
+    if type(doc) is dict and doc.get("format") == STAGE1_FORMAT:
+        return validate_state(convert_stage1_document(doc))
     require_object(doc, ("format", "version", "schema", "checksum", "state"))
     if type(doc["format"]) is not str or doc["format"] != FORMAT:
         raise validation_error("unsupported export format")
