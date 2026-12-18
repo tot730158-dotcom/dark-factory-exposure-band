@@ -143,6 +143,25 @@ def _validate_raw_structure(raw: Any) -> None:
         for item in raw[key]:
             if type(item) is not dict:
                 raise validation_error(f"state.{key} entries must be objects")
+    for index, scan in enumerate(raw["scans"]):
+        require_object(
+            scan,
+            ("deployment_id", "day", "packages", "source", "event_seq"),
+            field=f"state.scans[{index}]",
+        )
+    for index, change in enumerate(raw["changes"]):
+        require_object(
+            change,
+            (
+                "deployment_id",
+                "day",
+                "criticality",
+                "windows",
+                "previous_criticality",
+                "previous_windows",
+            ),
+            field=f"state.changes[{index}]",
+        )
     for key in ("releases",):
         for item in raw[key]:
             if type(item) is not dict:
@@ -174,6 +193,8 @@ def convert_stage3_document(doc: Any) -> dict:
     state["amendments"] = []
     state["withdrawals"] = []
     state["acceptances"] = []
+    if raw["highest_day"] > 0:
+        state["takeover_floor"] = raw["highest_day"]
     for advisory in state["advisories"].values():
         advisory["published_ranges"] = _clone(advisory["ranges"])
         advisory["published_severity"] = advisory["severity"]

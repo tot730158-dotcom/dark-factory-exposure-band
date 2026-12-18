@@ -183,7 +183,7 @@ _IDEMPOTENCY_OPTIONAL_KEYS = (
     "accept_seq",
     "scan_event_seq",
 )
-_STATE_OPTIONAL_KEYS = ("legacy_stage1_keys", "as_of_floor")
+_STATE_OPTIONAL_KEYS = ("legacy_stage1_keys", "as_of_floor", "takeover_floor")
 
 
 def _build_release_catalog(releases: list[dict]) -> dict[tuple[str, str], dict]:
@@ -253,6 +253,28 @@ _ADVISORY_AMENDMENTS_PATH_RE = re.compile(r"/advisories/([^/]+)/amendments")
 _ADVISORY_WITHDRAWAL_PATH_RE = re.compile(r"/advisories/([^/]+)/withdrawal")
 _SCAN_PATH_RE = re.compile(r"/deployments/([^/]+)/scans")
 _CHANGE_PATH_RE = re.compile(r"/deployments/([^/]+)/changes")
+
+
+def _record_bundle_max_day(records: list[dict]) -> int:
+    maximum = 0
+    for record in records:
+        stack = [record]
+        while stack:
+            current = stack.pop()
+            if type(current) is dict:
+                for record_key, item in current.items():
+                    if type(record_key) is str and (
+                        record_key == "day" or record_key.endswith("_day")
+                    ):
+                        if type(item) is int and item > maximum:
+                            maximum = item
+                    if type(item) in (dict, list):
+                        stack.append(item)
+            elif type(current) is list:
+                for item in current:
+                    if type(item) in (dict, list):
+                        stack.append(item)
+    return maximum
 
 
 def empty_state() -> dict:
@@ -916,6 +938,7 @@ def _validate_scans(
     deployments: dict[str, dict],
     release_catalog: dict,
     highest_day: int,
+    takeover_floor: int = 0,
 ) -> list[dict]:
     if type(raw) is not list:
         raise validation_error("state.scans must be a list")
@@ -963,6 +986,10 @@ def _validate_scans(
         accept_seq = _validate_record_accept_seq(
             item["accept_seq"], f"{field}.accept_seq"
         )
+        if accept_seq > 0 and day < takeover_floor:
+            raise validation_error(
+                f"{field}.day precedes the stage-3 takeover floor"
+            )
         record = {
             "deployment_id": deployment_id,
             "day": day,
@@ -2702,11 +2729,7 @@ def _validate_legacy_idempotency_record(
                         )
                     release = _find_release(release_catalog, eco, pkg, ver)
                     release_day = release["day"] if release is not None else None
-                    if (
-                        release_day is not None
-                        and release_day <= parsed["day"]
-                        and release_day < request_highest_day
-                    ):
+                    if release_day is not None and release_day < request_highest_day:
                         raise validation_error(
                             f"{sub} was already released before this request could fail"
                         )
@@ -2932,6 +2955,7 @@ def _validate_idempotency_record(
     success_day_counts: dict[int, int],
     legacy_success_day_counts: dict[int, int],
     scan_accept_map: dict[int, int | None],
+    takeover_floor: int = 0,
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(
@@ -3940,7 +3964,9 @@ def _validate_idempotency_record(
                     raise validation_error(
                         f"{field} scan response deployment values do not match change history"
                     )
-                if parsed["day"] < request_highest_day - 14:
+                if parsed["day"] < max(
+                    request_highest_day - 14, takeover_floor
+                ):
                     raise validation_error(
                         f"{field} scan success day is below the allowed late window"
                     )
@@ -3950,8 +3976,20 @@ def _validate_idempotency_record(
             code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "unknown_release"):
                 raise validation_error(f"{field} 409 response code is invalid for scans")
-            if code == "stale_time":
-                if not (parsed["day"] < request_highest_day - 14):
+            minimum_scan_day = max(request_highest_day - 14, takeover_floor)
+            if legacy_shape_early:
+                if code == "stale_time" and not (parsed["day"] < highest_day):
+                    raise validation_error(
+                        f"{field} stale_time refusal day is not below highest_day"
+                    )
+                _check_record_request_day(
+                    parsed["day"],
+                    request_highest_day,
+                    code == "stale_time",
+                    field,
+                )
+            elif code == "stale_time":
+                if not (parsed["day"] < minimum_scan_day):
                     raise validation_error(
                         f"{field} stale_time refusal day is not below the late-scan floor"
                     )
@@ -3959,7 +3997,7 @@ def _validate_idempotency_record(
                     parsed["day"], request_highest_day, True, field
                 )
             else:
-                if parsed["day"] < request_highest_day - 14:
+                if parsed["day"] < minimum_scan_day:
                     raise validation_error(
                         f"{field} scan refusal day is below the allowed late window"
                     )
@@ -3997,11 +4035,18 @@ def _validate_idempotency_record(
                         )
                     release = _find_release(release_catalog, eco, pkg, ver)
                     release_day = release["day"] if release is not None else None
-                    if (
-                        release_day is not None
-                        and release_day <= parsed["day"]
-                        and release_day < request_highest_day
-                    ):
+                    if legacy_shape_early:
+                        already_released = (
+                            release_day is not None
+                            and release_day < request_highest_day
+                        )
+                    else:
+                        already_released = (
+                            release_day is not None
+                            and release_day <= parsed["day"]
+                            and release_day < request_highest_day
+                        )
+                    if already_released:
                         raise validation_error(
                             f"{sub} was already released before this request could fail"
                         )
@@ -4361,6 +4406,7 @@ def _validate_idempotency(
     freezes: list[dict],
     success_day_counts: dict[int, int],
     accept_seq_counter: int,
+    takeover_floor: int = 0,
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
@@ -4499,6 +4545,7 @@ def _validate_idempotency(
                 effective_success_day_counts,
                 legacy_success_day_counts,
                 scan_accept_map,
+                takeover_floor,
             )
             new_scope[key] = record
             path = record["path"]
@@ -5022,6 +5069,8 @@ def validate_state(state: Any) -> dict:
     accept_seq_counter = validate_day(state["accept_seq"], "state.accept_seq")
     if "as_of_floor" in state:
         validate_day(state["as_of_floor"], "state.as_of_floor")
+    if "takeover_floor" in state:
+        validate_day(state["takeover_floor"], "state.takeover_floor")
 
     token_fields = ("feed_token", "scanner_token", "ops_token")
     role_tokens = {}
@@ -5064,7 +5113,14 @@ def validate_state(state: Any) -> dict:
         state["deployments"], teams, release_catalog, highest_day
     )
     freezes = _validate_freezes(state["freezes"], deployments, highest_day)
-    scans = _validate_scans(state["scans"], deployments, release_catalog, highest_day)
+    takeover_floor = state.get("takeover_floor", 0)
+    scans = _validate_scans(
+        state["scans"],
+        deployments,
+        release_catalog,
+        highest_day,
+        takeover_floor,
+    )
     changes = _validate_changes(state["changes"], deployments, highest_day)
     acceptances = _validate_acceptances(
         state["acceptances"], deployments, advisories, highest_day
@@ -5101,6 +5157,8 @@ def validate_state(state: Any) -> dict:
             raise validation_error("uninitialized state must have no exposures")
         if "as_of_floor" in state:
             raise validation_error("uninitialized state must not set as_of_floor")
+        if "takeover_floor" in state:
+            raise validation_error("uninitialized state must not set takeover_floor")
         state["exposures"] = {}
         return state
 
@@ -5210,6 +5268,7 @@ def validate_state(state: Any) -> dict:
         freezes,
         success_day_counts,
         accept_seq_counter,
+        takeover_floor,
     )
     legacy_actual = sorted(
         [caller_key, key]
@@ -5295,6 +5354,30 @@ def validate_state(state: Any) -> dict:
     elif legacy_stage2_records:
         raise validation_error(
             "legacy stage-2 records require state.as_of_floor"
+        )
+
+    legacy_stage3_records = [
+        record
+        for scope in idempotency.values()
+        for record in scope.values()
+        if record.get("legacy_stage3") is True
+    ]
+    legacy_stage3_max = _record_bundle_max_day(legacy_stage3_records)
+    if "takeover_floor" in state:
+        floor = state["takeover_floor"]
+        if floor <= 0:
+            raise validation_error("state.takeover_floor must be positive")
+        if not legacy_stage3_records:
+            raise validation_error(
+                "state.takeover_floor requires legacy stage-3 import records"
+            )
+        if floor != legacy_stage3_max:
+            raise validation_error(
+                "state.takeover_floor does not match the stage-3 import history"
+            )
+    elif legacy_stage3_max > 0:
+        raise validation_error(
+            "legacy stage-3 records require state.takeover_floor"
         )
 
     plan_contexts: dict[

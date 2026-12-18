@@ -875,16 +875,26 @@ class ValidationAndPersistenceTests(Base):
             )
             self.assertEqual(status, 204, payload)
             client = Client(target)
+            # Stage 4 W5 floor: scans before the document's highest day are stale.
+            status, payload = client.call(
+                "POST",
+                "/deployments/d1/scans",
+                token="scanner-token",
+                key="below-floor",
+                body={"day": 4, "packages": [{"package": "libz", "version": "1.0.0"}]},
+            )
+            client.assert_error(status, payload, 409, "stale_time")
             client.post(
                 "/deployments/d1/scans",
                 "scanner-token",
-                {"day": 4, "packages": [{"package": "libz", "version": "1.0.0"}]},
+                {"day": 10, "packages": [{"package": "libz", "version": "1.0.0"}]},
                 200,
+                key="at-floor",
             )
-            self.assertEqual(client.get("/exposures")["exposures"][0]["opened_day"], 4)
+            self.assertEqual(client.get("/exposures")["exposures"][0]["opened_day"], 10)
             self.assertEqual(
-                client.get("/exposures", query="as_of=5")["exposures"][0]["opened_day"],
-                4,
+                client.get("/exposures", query="as_of=10")["exposures"][0]["opened_day"],
+                10,
             )
             raw = target.export_bytes()
             with tempfile.TemporaryDirectory() as again_dir:

@@ -222,6 +222,8 @@ def _run_idempotent(
         if max_late_days is not None
         else request_highest_day
     )
+    if max_late_days is not None:
+        minimum_day = max(minimum_day, state.get("takeover_floor", 0))
     if day < minimum_day:
         return _store_refusal(
             store,
@@ -1154,7 +1156,9 @@ def _parse_known_value(
     return value
 
 
-def _parse_summary_query(query: str, highest_day: int, floor: int = 0):
+def _parse_summary_query(
+    query: str, highest_day: int, floor: int = 0, known_floor: int = 0
+):
     if query == "":
         return None, None
     try:
@@ -1188,14 +1192,18 @@ def _parse_summary_query(query: str, highest_day: int, floor: int = 0):
     if len(known_values) > 1:
         raise validation_error("duplicate query parameter: known")
     known = (
-        _parse_known_value(known_values[0], as_of, highest_day, floor)
+        _parse_known_value(
+            known_values[0], as_of, highest_day, max(floor, known_floor)
+        )
         if known_values
         else None
     )
     return as_of, known
 
 
-def _parse_exposure_query(query: str, highest_day: int, floor: int = 0):
+def _parse_exposure_query(
+    query: str, highest_day: int, floor: int = 0, known_floor: int = 0
+):
     if query == "":
         return None, None, 100, None, None, None
     try:
@@ -1257,7 +1265,9 @@ def _parse_exposure_query(query: str, highest_day: int, floor: int = 0):
     if len(known_values) > 1:
         raise validation_error("duplicate query parameter: known")
     known = (
-        _parse_known_value(known_values[0], as_of, highest_day, floor)
+        _parse_known_value(
+            known_values[0], as_of, highest_day, max(floor, known_floor)
+        )
         if known_values
         else None
     )
@@ -1276,7 +1286,10 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
         as_of,
         known,
     ) = _parse_exposure_query(
-        query, state["highest_day"], state.get("as_of_floor", 0)
+        query,
+        state["highest_day"],
+        state.get("as_of_floor", 0),
+        state.get("takeover_floor", 0),
     )
     if deployment_filter is not None:
         deployment = state["deployments"].get(deployment_filter)
@@ -1466,7 +1479,10 @@ def _handle_summary(store: StateStore, headers: Any, query: str):
     caller = authenticate(state, headers)
     require_may(caller, ("ops",))
     as_of, known = _parse_summary_query(
-        query, state["highest_day"], state.get("as_of_floor", 0)
+        query,
+        state["highest_day"],
+        state.get("as_of_floor", 0),
+        state.get("takeover_floor", 0),
     )
     if as_of is not None:
         return 200, json_bytes(
