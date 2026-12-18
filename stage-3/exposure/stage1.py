@@ -566,17 +566,23 @@ def convert_stage1_document(doc: Any) -> dict:
     raw_exposures = raw["exposures"]
     if type(raw_exposures) is list:
         raw_exposures = {}
-    exposures = {
-        key: {
+    exposures = {}
+    for key, item in raw_exposures.items():
+        advisory = raw["advisories"].get(item["advisory_id"])
+        via_package = (
+            advisory.get("package")
+            if type(advisory) is dict and type(advisory.get("package")) is str
+            else None
+        )
+        exposures[key] = {
             "deployment_id": item["deployment_id"],
             "advisory_id": item["advisory_id"],
             "ecosystem": "plain",
             "opened_day": item["opened_day"],
             "fix_by": item["fix_by"],
             "version": item["version"],
+            "via": [via_package] if via_package is not None else [],
         }
-        for key, item in raw_exposures.items()
-    }
     idempotency = {}
     legacy_keys = []
     for caller_key, scope in raw["idempotency"].items():

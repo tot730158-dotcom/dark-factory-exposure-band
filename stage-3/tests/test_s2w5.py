@@ -491,8 +491,13 @@ class Stage1TakeoverTests(unittest.TestCase):
                 stripped = []
                 for item in exposures2:
                     self.assertEqual(item["ecosystem"], "plain")
+                    self.assertEqual(item["via"], [item["package"]])
                     stripped.append(
-                        {k: v for k, v in item.items() if k != "ecosystem"}
+                        {
+                            k: v
+                            for k, v in item.items()
+                            if k not in ("ecosystem", "via")
+                        }
                     )
                 self.assertEqual(stripped, exposures1)
                 status, payload = api_call(

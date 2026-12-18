@@ -13,6 +13,7 @@ from typing import Any
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
 from .plans import PlanCandidateIndex, build_candidate_index, compute_plan_upgrades
+from .requirements import DeploymentRequirementGraph
 from .stage1 import (
     STAGE1_FORMAT,
     convert_stage1_document,
@@ -118,6 +119,7 @@ _EXPOSURE_KEYS = (
     "opened_day",
     "fix_by",
     "version",
+    "via",
 )
 _TOKEN_CHANGE_KEYS = ("role", "team_id", "old_token", "new_token", "day")
 _PLAN_KEYS = ("day", "slots", "upgrades")
@@ -745,8 +747,13 @@ def _simulate_open_exposures(
     deployments: dict[str, dict],
     advisories: dict[str, dict],
     scans: list[dict],
+    releases: list[dict],
     max_event_seq: int | None = None,
+    compute_via: bool = True,
 ) -> dict[str, dict]:
+    release_catalog = (
+        _build_release_catalog(releases) if compute_via else None
+    )
     advisory_meta: dict[str, dict] = {}
     for advisory_id, advisory in advisories.items():
         ecosystem = advisory["ecosystem"]
@@ -790,6 +797,23 @@ def _simulate_open_exposures(
     open_by_dep: dict[str, dict[str, dict]] = {
         deployment_id: {} for deployment_id in deployments
     }
+    current_graphs: dict[str, DeploymentRequirementGraph] = {}
+
+    def deployment_graph(
+        deployment_id: str,
+        running: dict[tuple[str, str], str],
+    ) -> DeploymentRequirementGraph:
+        graph = current_graphs.get(deployment_id)
+        if graph is None:
+            packages_list = [
+                {"ecosystem": eco, "package": pkg, "version": ver}
+                for (eco, pkg), ver in running.items()
+            ]
+            graph = DeploymentRequirementGraph(
+                packages_list, release_catalog=release_catalog
+            )
+            current_graphs[deployment_id] = graph
+        return graph
 
     def holds(version_text: str, advisory_id: str) -> bool:
         ecosystem = advisory_meta[advisory_id]["ecosystem"]
@@ -820,6 +844,11 @@ def _simulate_open_exposures(
                         "fix_by": published_day + offset,
                         "version": version,
                     }
+                    if compute_via:
+                        graph = deployment_graph(deployment_id, running)
+                        record["via"] = graph.via(
+                            meta["ecosystem"], meta["package"]
+                        )
                     key = f"{deployment_id}/{advisory_id}"
                     open_by_key[key] = record
                     open_by_dep[deployment_id][advisory_id] = record
@@ -866,6 +895,24 @@ def _simulate_open_exposures(
                 }
                 dep_open[advisory_id] = record
                 open_by_key[f"{deployment_id}/{advisory_id}"] = record
+        if compute_via:
+            packages_list = [
+                {"ecosystem": eco, "package": pkg, "version": ver}
+                for (eco, pkg), ver in new_packages.items()
+            ]
+            graph = DeploymentRequirementGraph(
+                packages_list, release_catalog=release_catalog
+            )
+            current_graphs[deployment_id] = graph
+            for advisory_id in list(dep_open.keys()):
+                meta = advisory_meta[advisory_id]
+                via = graph.via(meta["ecosystem"], meta["package"])
+                record = dep_open[advisory_id]
+                if record.get("via") != via:
+                    updated = dict(record)
+                    updated["via"] = via
+                    dep_open[advisory_id] = updated
+                    open_by_key[f"{deployment_id}/{advisory_id}"] = updated
         current_packages[deployment_id] = new_packages
     return open_by_key
 
@@ -897,6 +944,7 @@ def _validate_exposures(
     deployments: dict[str, dict],
     advisories: dict[str, dict],
     scans: list[dict],
+    releases: list[dict],
     highest_day: int,
 ) -> dict[str, dict]:
     if type(raw) is list:
@@ -906,7 +954,7 @@ def _validate_exposures(
             raise validation_error("state.exposures must be an object")
     if type(raw) is not dict:
         raise validation_error("state.exposures must be an object")
-    expected = _simulate_open_exposures(deployments, advisories, scans)
+    expected = _simulate_open_exposures(deployments, advisories, scans, releases)
     if set(raw.keys()) != set(expected.keys()):
         raise validation_error("state.exposures does not match open exposure history")
     exposures: dict[str, dict] = {}
@@ -919,6 +967,21 @@ def _validate_exposures(
         version = validate_version(item["version"], ecosystem, f"{field}.version")
         opened_day = validate_day(item["opened_day"], f"{field}.opened_day")
         fix_by = validate_day(item["fix_by"], f"{field}.fix_by")
+        raw_via = item["via"]
+        if type(raw_via) is not list:
+            raise validation_error(f"{field}.via must be a list")
+        via = []
+        seen_via = set()
+        for index, name in enumerate(raw_via):
+            package_name = validate_package(
+                name, f"{field}.via[{index}]"
+            )
+            if package_name in seen_via:
+                raise validation_error(f"{field}.via must not repeat packages")
+            seen_via.add(package_name)
+            via.append(package_name)
+        if via != sorted(via):
+            raise validation_error(f"{field}.via must be in package order")
         if opened_day > highest_day:
             raise validation_error(f"{field}.opened_day exceeds highest_day")
         exp = expected[key]
@@ -931,6 +994,7 @@ def _validate_exposures(
             or version != exp["version"]
             or opened_day != exp["opened_day"]
             or fix_by != exp["fix_by"]
+            or via != exp["via"]
         ):
             raise validation_error(f"{field} does not match exposure history")
         exposures[key] = {
@@ -940,6 +1004,7 @@ def _validate_exposures(
             "opened_day": opened_day,
             "fix_by": fix_by,
             "version": version,
+            "via": via,
         }
     return exposures
 
@@ -1268,7 +1333,12 @@ def _validate_plan_policies(
             exposures_at_plan = exposure_sim_cache.get(event_seq)
             if exposures_at_plan is None:
                 exposures_at_plan = _simulate_open_exposures(
-                    deployments, advisories, scans, max_event_seq=event_seq
+                    deployments,
+                    advisories,
+                    scans,
+                    releases,
+                    max_event_seq=event_seq,
+                    compute_via=False,
                 )
                 exposure_sim_cache[event_seq] = exposures_at_plan
             releases_available = releases[:release_count]
@@ -3651,7 +3721,7 @@ def validate_state(state: Any) -> dict:
         state["token_changes"], teams, role_tokens, highest_day, state["used_tokens"]
     )
     exposures = _validate_exposures(
-        state["exposures"], deployments, advisories, scans, highest_day
+        state["exposures"], deployments, advisories, scans, releases, highest_day
     )
 
     max_recorded_day = 0

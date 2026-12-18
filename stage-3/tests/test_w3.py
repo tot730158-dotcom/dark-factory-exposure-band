@@ -269,7 +269,7 @@ class ExposureLifecycleTests(W3Base):
             view = by_adv[adv_id]
             self.assertEqual(set(view.keys()), {
                 "deployment_id", "advisory_id", "ecosystem", "package", "version",
-                "opened_day", "fix_by", "exploited", "overdue",
+                "via", "opened_day", "fix_by", "exploited", "overdue",
             })
             self.assertEqual(view["deployment_id"], "d1")
             self.assertEqual(view["package"], "p")
@@ -818,7 +818,7 @@ class ExposuresQueryTests(W3Base):
         view = doc["exposures"][0]
         self.assertEqual(set(view.keys()), {
             "deployment_id", "advisory_id", "ecosystem", "package", "version",
-            "opened_day", "fix_by", "exploited", "overdue",
+            "via", "opened_day", "fix_by", "exploited", "overdue",
         })
         self.assertEqual(view["package"], "p")
         self.assertEqual(view["version"], "1.0.0")
@@ -1287,6 +1287,7 @@ class PersistenceAndImportTests(W3Base):
         self.assertEqual(doc["state"]["exposures"]["d1/A"], {
             "deployment_id": "d1", "advisory_id": "A", "ecosystem": "plain",
             "opened_day": 2, "fix_by": 32, "version": "1.0.0",
+            "via": ["a"],
         })
         target = self.start_server()
         baseline = self.export_raw(target)

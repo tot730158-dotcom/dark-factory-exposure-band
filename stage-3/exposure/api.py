@@ -15,6 +15,7 @@ from .auth import (
 from .errors import ApiError, conflict, not_found, validation_error
 from .jsonio import json_bytes, parse_json_object
 from .plans import PlanCandidateIndex, build_candidate_index, frozen_deployments_for_day
+from .requirements import DeploymentRequirementGraph, build_release_catalog
 from .state import StateStore
 from .validation import (
     fix_by_offset,
@@ -88,6 +89,7 @@ def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
         "ecosystem": advisory["ecosystem"],
         "package": advisory["package"],
         "version": exposure["version"],
+        "via": list(exposure["via"]),
         "opened_day": exposure["opened_day"],
         "fix_by": exposure["fix_by"],
         "exploited": advisory["exploited_day"] is not None,
@@ -338,6 +340,7 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
         }
         tx.set(["advisories", advisory_id], advisory)
         offset = fix_by_offset(advisory["severity"])
+        release_catalog = build_release_catalog(state["releases"])
         for deployment_id, deployment in state["deployments"].items():
             for item in deployment["packages"]:
                 if (
@@ -348,6 +351,10 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
                 if version_in_ranges(
                     item["version"], advisory["ranges"], advisory["ecosystem"]
                 ):
+                    graph = DeploymentRequirementGraph(
+                        deployment["packages"],
+                        release_catalog=release_catalog,
+                    )
                     exposure = {
                         "deployment_id": deployment_id,
                         "advisory_id": advisory_id,
@@ -355,6 +362,9 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
                         "opened_day": day,
                         "fix_by": day + offset,
                         "version": item["version"],
+                        "via": graph.via(
+                            advisory["ecosystem"], advisory["package"]
+                        ),
                     }
                     tx.set(["exposures", f"{deployment_id}/{advisory_id}"], exposure)
                 break
@@ -592,12 +602,16 @@ def _handle_scans(
         for advisory_id in old_exposures:
             if advisory_id not in new_hold:
                 tx.delete(["exposures", f"{deployment_id}/{advisory_id}"])
+        graph = DeploymentRequirementGraph(new_packages, state["releases"])
         for advisory_id, version in new_hold.items():
             old = old_exposures.get(advisory_id)
             if old is not None:
-                if old["version"] != version:
+                advisory = state["advisories"][advisory_id]
+                via = graph.via(advisory["ecosystem"], advisory["package"])
+                if old["version"] != version or old.get("via") != via:
                     updated = dict(old)
                     updated["version"] = version
+                    updated["via"] = via
                     tx.set(["exposures", f"{deployment_id}/{advisory_id}"], updated)
             else:
                 advisory = state["advisories"][advisory_id]
@@ -608,6 +622,7 @@ def _handle_scans(
                     "opened_day": day,
                     "fix_by": day + fix_by_offset(advisory["severity"]),
                     "version": version,
+                    "via": graph.via(advisory["ecosystem"], advisory["package"]),
                 }
                 tx.set(["exposures", f"{deployment_id}/{advisory_id}"], exposure)
 
