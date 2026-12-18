@@ -117,8 +117,8 @@ def _historical_exposure_view(
     advisory: dict,
     as_of: int,
     via: list[str],
+    exploited_day: int | None,
 ) -> dict:
-    exploited_day = advisory["exploited_day"]
     return {
         "deployment_id": exposure["deployment_id"],
         "advisory_id": exposure["advisory_id"],
@@ -215,7 +215,9 @@ def _run_idempotent(
         )
     request_yank_count = len(state["yanks"])
     request_freeze_count = len(state["freezes"])
+    accept_seq = state["accept_seq"] + 1
     tx = store.begin()
+    tx.next_accept_seq = accept_seq
     try:
         status, response = state_action(caller, parsed, context, tx)
     except ApiError as exc:
@@ -236,7 +238,6 @@ def _run_idempotent(
                 extra.get("unreleased_pairs"),
             )
         raise
-    accept_seq = state["accept_seq"] + 1
     tx.set(["accept_seq"], accept_seq)
     record = {
         "path": path,
@@ -393,6 +394,8 @@ def _handle_advisories(store: StateStore, headers: Any, path: str, body_bytes: b
             "published_severity": parsed["severity"],
             "exploited_flag_day": None,
             "event_seq": _next_event_seq(state),
+            "accept_seq": tx.next_accept_seq,
+            "exploited_accept_seq": None,
         }
         tx.set(["advisories", advisory_id], advisory)
         offset = fix_by_offset(advisory["severity"])
@@ -629,6 +632,7 @@ def _handle_amendments(
                 "ranges": [dict(rng) for rng in new_ranges],
                 "severity": new_severity,
                 "event_seq": event_seq,
+                "accept_seq": tx.next_accept_seq,
             },
         )
         for kind, key, value in updates:
@@ -687,6 +691,7 @@ def _handle_withdrawal(
                 "advisory_id": advisory_id,
                 "day": day,
                 "event_seq": event_seq,
+                "accept_seq": tx.next_accept_seq,
             },
         )
         for key in exposure_keys:
@@ -738,6 +743,7 @@ def _handle_exploited(
         advisory = dict(current)
         advisory["exploited_day"] = since if since is not None else day
         advisory["exploited_flag_day"] = day
+        advisory["exploited_accept_seq"] = tx.next_accept_seq
         tx.set(["advisories", advisory_id], advisory)
         tx.accept_day(day, 200)
         return 200, {"advisory": _advisory_view(advisory)}
@@ -832,6 +838,7 @@ def _handle_scans(
                 "packages": [dict(item) for item in new_packages],
                 "source": "direct",
                 "event_seq": event_seq,
+                "accept_seq": tx.next_accept_seq,
             },
         )
         current_deployment = state["deployments"][deployment_id]
@@ -994,6 +1001,7 @@ def _handle_changes(
                 "windows": list(windows),
                 "previous_criticality": current["criticality"],
                 "previous_windows": list(current["windows"]),
+                "accept_seq": tx.next_accept_seq,
             },
         )
         tx.accept_day(day, 200)
@@ -1050,20 +1058,94 @@ def _parse_as_of_query(query: str, highest_day: int, floor: int = 0) -> int | No
     return _parse_as_of_value(params["as_of"], highest_day, floor)
 
 
+def _parse_known_value(
+    text: str, as_of: int | None, highest_day: int, floor: int = 0
+) -> int:
+    if as_of is None:
+        raise validation_error("known requires as_of")
+    if _DAY_QUERY_RE.fullmatch(text) is None:
+        raise validation_error(
+            "known must be an integer day from as_of to the highest accepted day"
+        )
+    try:
+        value = int(text)
+    except (ValueError, OverflowError) as exc:
+        raise validation_error(
+            "known must be an integer day from as_of to the highest accepted day"
+        ) from exc
+    if value < as_of or value > highest_day or value < floor:
+        raise validation_error(
+            "known must be an integer day from as_of to the highest accepted day"
+        )
+    return value
+
+
+def _parse_summary_query(query: str, highest_day: int, floor: int = 0):
+    if query == "":
+        return None, None
+    try:
+        pairs = parse_qsl(
+            query, keep_blank_values=True, encoding="utf-8", errors="strict"
+        )
+    except Exception as exc:
+        raise validation_error("malformed query string") from exc
+    params: dict[str, str] = {}
+    as_of_values: list[str] = []
+    known_values: list[str] = []
+    for key, value in pairs:
+        if key not in ("as_of", "known"):
+            raise validation_error(f"unknown query parameter: {key}")
+        if key == "as_of":
+            as_of_values.append(value)
+            continue
+        if key == "known":
+            known_values.append(value)
+            continue
+        if key in params:
+            raise validation_error(f"duplicate query parameter: {key}")
+        params[key] = value
+    if len(as_of_values) > 1:
+        raise validation_error("duplicate query parameter: as_of")
+    as_of = (
+        _parse_as_of_value(as_of_values[0], highest_day, floor)
+        if as_of_values
+        else None
+    )
+    if len(known_values) > 1:
+        raise validation_error("duplicate query parameter: known")
+    known = (
+        _parse_known_value(known_values[0], as_of, highest_day, floor)
+        if known_values
+        else None
+    )
+    return as_of, known
+
+
 def _parse_exposure_query(query: str, highest_day: int, floor: int = 0):
     if query == "":
-        return None, None, 100, None, None
+        return None, None, 100, None, None, None
     try:
         pairs = parse_qsl(query, keep_blank_values=True, encoding="utf-8", errors="strict")
     except Exception as exc:
         raise validation_error("malformed query string") from exc
     params: dict[str, str] = {}
     as_of_values: list[str] = []
+    known_values: list[str] = []
     for key, value in pairs:
-        if key not in ("deployment_id", "ecosystem", "limit", "after", "as_of"):
+        if key not in (
+            "deployment_id",
+            "ecosystem",
+            "limit",
+            "after",
+            "as_of",
+            "known",
+        ):
             raise validation_error(f"unknown query parameter: {key}")
         if key == "as_of":
             as_of_values.append(value)
+            continue
+        if key == "known":
+            known_values.append(value)
             continue
         if key in params:
             raise validation_error(f"duplicate query parameter: {key}")
@@ -1098,14 +1180,28 @@ def _parse_exposure_query(query: str, highest_day: int, floor: int = 0):
         if as_of_values
         else None
     )
-    return deployment_id, ecosystem, limit, after, as_of
+    if len(known_values) > 1:
+        raise validation_error("duplicate query parameter: known")
+    known = (
+        _parse_known_value(known_values[0], as_of, highest_day, floor)
+        if known_values
+        else None
+    )
+    return deployment_id, ecosystem, limit, after, as_of, known
 
 
 def _handle_exposures(store: StateStore, headers: Any, query: str):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("team", "ops"))
-    deployment_filter, ecosystem_filter, limit, after, as_of = _parse_exposure_query(
+    (
+        deployment_filter,
+        ecosystem_filter,
+        limit,
+        after,
+        as_of,
+        known,
+    ) = _parse_exposure_query(
         query, state["highest_day"], state.get("as_of_floor", 0)
     )
     if deployment_filter is not None:
@@ -1148,7 +1244,12 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
             for exposure in page
         ]
         return 200, json_bytes({"exposures": views, "has_more": len(exposures) > limit})
-    snapshot = store.get_history_index().snapshot_at(as_of)
+    history_index = store.get_history_index()
+    snapshot = (
+        history_index.snapshot_at(as_of)
+        if known is None
+        else history_index.known_snapshot(as_of, known)
+    )
     historical = []
     for key in snapshot.sorted_exposure_keys():
         exposure = snapshot.exposures[key]
@@ -1181,7 +1282,15 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
             advisory["ecosystem"],
             advisory["package"],
         )
-        views.append(_historical_exposure_view(exposure, advisory, as_of, via))
+        views.append(
+            _historical_exposure_view(
+                exposure,
+                advisory,
+                as_of,
+                via,
+                snapshot.advisory_exploited[advisory["advisory_id"]],
+            )
+        )
     return 200, json_bytes(
         {"exposures": views, "has_more": len(historical) > limit}
     )
@@ -1260,11 +1369,13 @@ def _handle_summary(store: StateStore, headers: Any, query: str):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("ops",))
-    as_of = _parse_as_of_query(
+    as_of, known = _parse_summary_query(
         query, state["highest_day"], state.get("as_of_floor", 0)
     )
     if as_of is not None:
-        return 200, json_bytes(store.get_history_index().summary(as_of))
+        return 200, json_bytes(
+            store.get_history_index().summary(as_of, known=known)
+        )
     if store._summary_cache is not None:
         return 200, store._summary_cache
     day = state["highest_day"]

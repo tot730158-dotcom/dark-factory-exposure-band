@@ -759,10 +759,14 @@ class DeploymentAndChangeTests(W3Base):
         # History records resulting values; days nondecreasing.
         doc = self.export()
         changes = doc["state"]["changes"]
-        self.assertEqual(changes[-1], {
-            "deployment_id": "d1", "day": 9, "criticality": 4, "windows": [0],
-            "previous_criticality": 2, "previous_windows": [0],
-        })
+        self.assertIsInstance(changes[-1].get("accept_seq"), int)
+        self.assertEqual(
+            {k: v for k, v in changes[-1].items() if k != "accept_seq"},
+            {
+                "deployment_id": "d1", "day": 9, "criticality": 4, "windows": [0],
+                "previous_criticality": 2, "previous_windows": [0],
+            },
+        )
         self.assertEqual(doc["state"]["deployments"]["d1"]["criticality"], 4)
         self.assertEqual(doc["state"]["deployments"]["d1"]["windows"], [0])
 

@@ -663,6 +663,10 @@ def convert_stage1_document(doc: Any) -> dict:
                 "published_severity": item["severity"],
                 "exploited_flag_day": item["exploited_day"],
                 "event_seq": item["event_seq"],
+                "accept_seq": 0,
+                "exploited_accept_seq": (
+                    0 if item["exploited_day"] is not None else None
+                ),
             }
             for advisory_id, item in raw["advisories"].items()
         },
@@ -675,10 +679,13 @@ def convert_stage1_document(doc: Any) -> dict:
                 "packages": conversions(item["packages"]),
                 "source": item["source"],
                 "event_seq": item["event_seq"],
+                "accept_seq": 0,
             }
             for item in raw["scans"]
         ],
-        "changes": _clone(raw["changes"]),
+        "changes": [
+            {**item, "accept_seq": 0} for item in _clone(raw["changes"])
+        ],
         "token_changes": _clone(raw["token_changes"]),
         "exposures": exposures,
         "plans": {

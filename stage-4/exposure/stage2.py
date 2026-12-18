@@ -564,13 +564,21 @@ def convert_stage2_document(doc: Any) -> dict:
                 "published_severity": item["severity"],
                 "exploited_flag_day": item["exploited_day"],
                 "event_seq": item["event_seq"],
+                "accept_seq": 0,
+                "exploited_accept_seq": (
+                    0 if item["exploited_day"] is not None else None
+                ),
             }
             for advisory_id, item in raw["advisories"].items()
         },
         "amendments": [],
         "withdrawals": [],
-        "scans": _clone(raw["scans"]),
-        "changes": _clone(raw["changes"]),
+        "scans": [
+            {**item, "accept_seq": 0} for item in _clone(raw["scans"])
+        ],
+        "changes": [
+            {**item, "accept_seq": 0} for item in _clone(raw["changes"])
+        ],
         "token_changes": _clone(raw["token_changes"]),
         "exposures": exposures,
         "plans": {

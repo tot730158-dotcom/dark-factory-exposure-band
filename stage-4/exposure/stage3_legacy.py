@@ -170,6 +170,14 @@ def convert_stage3_document(doc: Any) -> dict:
         advisory["amended_day"] = None
         advisory["withdrawn_day"] = None
         advisory["exploited_flag_day"] = advisory["exploited_day"]
+        advisory["accept_seq"] = 0
+        advisory["exploited_accept_seq"] = (
+            0 if advisory["exploited_day"] is not None else None
+        )
+    for scan in state["scans"]:
+        scan["accept_seq"] = 0
+    for change in state["changes"]:
+        change["accept_seq"] = 0
     for scope in state["idempotency"].values():
         for record in scope.values():
             record["legacy_stage3"] = True

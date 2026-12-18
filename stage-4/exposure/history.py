@@ -18,6 +18,7 @@ class HistorySnapshot:
         "last_scan_day",
         "values",
         "advisory_severity",
+        "advisory_exploited",
         "release_catalog",
         "_via_cache",
         "_sorted_keys",
@@ -32,6 +33,7 @@ class HistorySnapshot:
         last_scan_day: dict[str, int | None],
         values: dict[str, tuple[int, tuple[int, ...]]],
         advisory_severity: dict[str, int],
+        advisory_exploited: dict[str, int | None],
         release_catalog: dict,
     ) -> None:
         self.day = day
@@ -40,6 +42,7 @@ class HistorySnapshot:
         self.last_scan_day = last_scan_day
         self.values = values
         self.advisory_severity = advisory_severity
+        self.advisory_exploited = advisory_exploited
         self.release_catalog = release_catalog
         self._via_cache: dict[str, DeploymentRequirementGraph] = {}
         self._sorted_keys: list[str] | None = None
@@ -126,7 +129,25 @@ class HistoryIndex:
         self._engine_day: int | None = None
         self._engine_snapshots: dict[int, dict] = {}
         self._snapshots: dict[int, HistorySnapshot] = {}
+        self._known_snapshots: dict[tuple[int, int], HistorySnapshot] = {}
         self._snapshot_limit = 32
+        accept_days: list[tuple[int, int]] = []
+        for scope in state.get("idempotency", {}).values():
+            if type(scope) is not dict:
+                continue
+            for record in scope.values():
+                if type(record) is not dict:
+                    continue
+                accept_seq = record.get("accept_seq")
+                body = record.get("request_body")
+                if (
+                    type(accept_seq) is int
+                    and type(body) is dict
+                    and type(body.get("day")) is int
+                ):
+                    accept_days.append((accept_seq, body["day"]))
+        accept_days.sort()
+        self._accept_days = accept_days
 
     def _deployment_values_at(
         self, deployment_id: str, day: int
@@ -140,9 +161,11 @@ class HistoryIndex:
             value = (criticality, windows)
         return value
 
-    def _all_values_at(self, day: int) -> dict[str, tuple[int, tuple[int, ...]]]:
+    def _all_values_at(
+        self, day: int, changes: list[dict] | None = None
+    ) -> dict[str, tuple[int, tuple[int, ...]]]:
         values = dict(self._deployment_initial)
-        for change in self.changes:
+        for change in self.changes if changes is None else changes:
             if change["day"] > day:
                 break
             values[change["deployment_id"]] = (
@@ -184,6 +207,10 @@ class HistoryIndex:
             dict(self.engine.last_scan_day),
             self._all_values_at(day),
             advisory_severity,
+            {
+                advisory_id: advisory["exploited_day"]
+                for advisory_id, advisory in self.advisories.items()
+            },
             self.release_catalog,
         )
         self._snapshots[day] = snapshot
@@ -193,6 +220,97 @@ class HistoryIndex:
             del self._snapshots[oldest]
             self._engine_snapshots.pop(oldest, None)
         return snapshot
+
+    def _cutoff_for_known(self, known: int) -> int | None:
+        for accept_seq, request_day in self._accept_days:
+            if request_day > known:
+                return accept_seq
+        return None
+
+    def known_snapshot(self, as_of: int, known: int) -> HistorySnapshot:
+        cache_key = (as_of, known)
+        cached = self._known_snapshots.get(cache_key)
+        if cached is not None:
+            return cached
+        cutoff = self._cutoff_for_known(known)
+
+        def included(accept_seq: Any) -> bool:
+            if cutoff is None:
+                return True
+            if type(accept_seq) is not int:
+                return True
+            return accept_seq < cutoff
+
+        filtered_advisories = {
+            advisory_id: advisory
+            for advisory_id, advisory in self.advisories.items()
+            if included(advisory.get("accept_seq", 0))
+        }
+        filtered_scans = [
+            scan
+            for scan in self.scans
+            if included(scan.get("accept_seq", 0))
+        ]
+        filtered_amendments = [
+            amendment
+            for amendment in self.amendments
+            if included(amendment.get("accept_seq", 0))
+        ]
+        filtered_withdrawals = [
+            withdrawal
+            for withdrawal in self.withdrawals
+            if included(withdrawal.get("accept_seq", 0))
+        ]
+        filtered_changes = [
+            change
+            for change in self.changes
+            if included(change.get("accept_seq", 0))
+        ]
+        engine = ExposureEngine(
+            self.deployments,
+            filtered_advisories,
+            filtered_scans,
+            self.releases,
+            filtered_amendments,
+            filtered_withdrawals,
+            cutoff_day=as_of,
+        )
+        engine.process_all()
+        exposures = engine.snapshot_exposures(compute_via=False)
+        advisory_severity = {
+            advisory_id: state["severity"]
+            for advisory_id, state in engine.advisory_states.items()
+            if state["active"]
+        }
+        advisory_exploited: dict[str, int | None] = {}
+        for advisory_id, advisory in self.advisories.items():
+            exploited_day = advisory["exploited_day"]
+            if exploited_day is None:
+                advisory_exploited[advisory_id] = None
+                continue
+            exploited_accept = advisory.get("exploited_accept_seq", 0)
+            advisory_exploited[advisory_id] = (
+                exploited_day if included(exploited_accept) else None
+            )
+        snapshot = HistorySnapshot(
+            as_of,
+            exposures,
+            {
+                deployment_id: dict(running)
+                for deployment_id, running in engine.packages.items()
+            },
+            dict(engine.last_scan_day),
+            self._all_values_at(as_of, filtered_changes),
+            advisory_severity,
+            advisory_exploited,
+            self.release_catalog,
+        )
+        self._known_snapshots[cache_key] = snapshot
+        if len(self._known_snapshots) > self._snapshot_limit:
+            oldest = next(iter(self._known_snapshots))
+            del self._known_snapshots[oldest]
+        return snapshot
+
 
     def deployment_at(self, deployment_id: str, day: int) -> dict:
         snapshot = self.snapshot_at(day)
@@ -212,8 +330,10 @@ class HistoryIndex:
             "last_scan_day": snapshot.last_scan_day.get(deployment_id),
         }
 
-    def summary(self, day: int) -> dict:
-        snapshot = self.snapshot_at(day)
+    def summary(self, day: int, known: int | None = None) -> dict:
+        snapshot = (
+            self.snapshot_at(day) if known is None else self.known_snapshot(day, known)
+        )
         if snapshot._summary is None:
             overdue = 0
             exploited_open = 0
@@ -224,7 +344,9 @@ class HistoryIndex:
                 advisory_id = exposure["advisory_id"]
                 advisory = advisories[advisory_id]
                 is_overdue = day > exposure["fix_by"]
-                exploited_day = advisory["exploited_day"]
+                exploited_day = snapshot.advisory_exploited.get(
+                    advisory_id, advisory["exploited_day"]
+                )
                 is_exploited = exploited_day is not None and exploited_day <= day
                 if is_overdue:
                     overdue += 1

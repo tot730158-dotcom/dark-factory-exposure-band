@@ -845,6 +845,12 @@ class ValidationAndPersistenceTests(Base):
             advisory.pop("amended_day")
             advisory.pop("withdrawn_day")
             advisory.pop("exploited_flag_day")
+            advisory.pop("accept_seq")
+            advisory.pop("exploited_accept_seq")
+        for scan in old_state["scans"]:
+            scan.pop("accept_seq", None)
+        for change in old_state["changes"]:
+            change.pop("accept_seq", None)
         for scope in old_state["idempotency"].values():
             for record in scope.values():
                 record.pop("legacy_stage3", None)

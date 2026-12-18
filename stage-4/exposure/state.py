@@ -117,10 +117,26 @@ _ADVISORY_STATE_KEYS = _ADVISORY_RESPONSE_KEYS + (
     "published_severity",
     "exploited_flag_day",
     "event_seq",
+    "accept_seq",
+    "exploited_accept_seq",
 )
-_AMENDMENT_KEYS = ("advisory_id", "day", "ranges", "severity", "event_seq")
-_WITHDRAWAL_KEYS = ("advisory_id", "day", "event_seq")
-_SCAN_KEYS = ("deployment_id", "day", "packages", "source", "event_seq")
+_AMENDMENT_KEYS = (
+    "advisory_id",
+    "day",
+    "ranges",
+    "severity",
+    "event_seq",
+    "accept_seq",
+)
+_WITHDRAWAL_KEYS = ("advisory_id", "day", "event_seq", "accept_seq")
+_SCAN_KEYS = (
+    "deployment_id",
+    "day",
+    "packages",
+    "source",
+    "event_seq",
+    "accept_seq",
+)
 _CHANGE_KEYS = (
     "deployment_id",
     "day",
@@ -128,6 +144,7 @@ _CHANGE_KEYS = (
     "windows",
     "previous_criticality",
     "previous_windows",
+    "accept_seq",
 )
 _EXPOSURE_KEYS = (
     "deployment_id",
@@ -484,6 +501,14 @@ def _validate_freezes(
     return freezes
 
 
+def _validate_record_accept_seq(value: Any, field: str, allow_zero: bool = True) -> int:
+    if not is_int(value) or (value < 0 if allow_zero else value < 1):
+        if allow_zero:
+            raise validation_error(f"{field} must be an integer >= 0")
+        raise validation_error(f"{field} must be an integer >= 1")
+    return value
+
+
 def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
     if type(raw) is not dict:
         raise validation_error("state.advisories must be an object")
@@ -562,6 +587,19 @@ def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
         event_seq = item["event_seq"]
         if not is_int(event_seq) or event_seq < 1:
             raise validation_error(f"{field}.event_seq must be an integer >= 1")
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq"
+        )
+        exploited_accept_seq = item["exploited_accept_seq"]
+        if exploited_day is None:
+            if exploited_accept_seq is not None:
+                raise validation_error(
+                    f"{field}.exploited_accept_seq must be null when exploited_day is null"
+                )
+        else:
+            exploited_accept_seq = _validate_record_accept_seq(
+                exploited_accept_seq, f"{field}.exploited_accept_seq"
+            )
         advisories[advisory_id] = {
             "advisory_id": advisory_id,
             "ecosystem": ecosystem,
@@ -577,6 +615,8 @@ def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
             "published_severity": published_severity,
             "exploited_flag_day": exploited_flag_day,
             "event_seq": event_seq,
+            "accept_seq": accept_seq,
+            "exploited_accept_seq": exploited_accept_seq,
         }
     return advisories
 
@@ -614,6 +654,9 @@ def _validate_amendments(
         if event_seq in seen_sequences:
             raise validation_error("amendment event_seq values must be unique")
         seen_sequences.add(event_seq)
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq", allow_zero=False
+        )
         amendments.append(
             {
                 "advisory_id": advisory_id,
@@ -621,6 +664,7 @@ def _validate_amendments(
                 "ranges": ranges,
                 "severity": severity,
                 "event_seq": event_seq,
+                "accept_seq": accept_seq,
             }
         )
     return amendments
@@ -659,8 +703,16 @@ def _validate_withdrawals(
         if event_seq in seen_sequences:
             raise validation_error("withdrawal event_seq values must be unique")
         seen_sequences.add(event_seq)
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq", allow_zero=False
+        )
         withdrawals.append(
-            {"advisory_id": advisory_id, "day": day, "event_seq": event_seq}
+            {
+                "advisory_id": advisory_id,
+                "day": day,
+                "event_seq": event_seq,
+                "accept_seq": accept_seq,
+            }
         )
     return withdrawals
 
@@ -891,12 +943,16 @@ def _validate_scans(
         source = item["source"]
         if type(source) is not str or source != "direct":
             raise validation_error(f"{field}.source must be 'direct' in this format")
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq"
+        )
         record = {
             "deployment_id": deployment_id,
             "day": day,
             "packages": packages,
             "source": source,
             "event_seq": event_seq,
+            "accept_seq": accept_seq,
         }
         scans.append(record)
         per_deployment[deployment_id].append(record)
@@ -957,6 +1013,9 @@ def _validate_changes(
         previous_windows = validate_windows(
             item["previous_windows"], f"{field}.previous_windows"
         )
+        accept_seq = _validate_record_accept_seq(
+            item["accept_seq"], f"{field}.accept_seq"
+        )
         record = {
             "deployment_id": deployment_id,
             "day": day,
@@ -964,6 +1023,7 @@ def _validate_changes(
             "windows": windows,
             "previous_criticality": previous_criticality,
             "previous_windows": previous_windows,
+            "accept_seq": accept_seq,
         }
         previous = previous_by_deployment.get(deployment_id)
         if previous is not None and previous != (previous_criticality, previous_windows):
@@ -1072,17 +1132,40 @@ def _validate_event_timeline(
 ) -> None:
     events = []
     for advisory in advisories.values():
-        events.append((advisory["event_seq"], advisory["published_day"], "advisory"))
+        events.append(
+            (
+                advisory["event_seq"],
+                advisory["published_day"],
+                "advisory",
+                advisory["accept_seq"],
+            )
+        )
     for scan in scans:
-        events.append((scan["event_seq"], scan["day"], "scan"))
+        events.append((scan["event_seq"], scan["day"], "scan", scan["accept_seq"]))
     for amendment in amendments:
-        events.append((amendment["event_seq"], amendment["day"], "amendment"))
+        events.append(
+            (
+                amendment["event_seq"],
+                amendment["day"],
+                "amendment",
+                amendment["accept_seq"],
+            )
+        )
     for withdrawal in withdrawals:
-        events.append((withdrawal["event_seq"], withdrawal["day"], "withdrawal"))
+        events.append(
+            (
+                withdrawal["event_seq"],
+                withdrawal["day"],
+                "withdrawal",
+                withdrawal["accept_seq"],
+            )
+        )
     events.sort(key=lambda item: item[0])
     expected_seq = 1
     last_non_scan_day = -1
-    for event_seq, day, kind in events:
+    seen_native_accept = False
+    last_event_accept = 0
+    for event_seq, day, kind, accept_seq in events:
         if event_seq != expected_seq:
             if event_seq < expected_seq:
                 raise validation_error("scan/advisory event_seq values must be unique")
@@ -1094,6 +1177,18 @@ def _validate_event_timeline(
                     "advisory/amendment/withdrawal event days must be nondecreasing by event_seq"
                 )
             last_non_scan_day = day
+        if accept_seq == 0:
+            if seen_native_accept:
+                raise validation_error(
+                    "legacy exposure event appears after native acceptance context"
+                )
+        else:
+            if accept_seq <= last_event_accept:
+                raise validation_error(
+                    "exposure event accept_seq conflicts with event_seq ordering"
+                )
+            seen_native_accept = True
+            last_event_accept = accept_seq
 
 
 def _validate_exposures(
@@ -4025,6 +4120,10 @@ def _validate_idempotency(
     amendment_success_list = []
     withdrawal_success_list = []
     scan_success_list = []
+    scan_accept_by_event_seq: dict[int, int] = {}
+    advisory_pub_accept: dict[str, int] = {}
+    exploit_accept: dict[str, int] = {}
+    change_accept_entries = []
     change_success_groups: dict[tuple, list[int]] = {}
     plan_success_days = []
     yank_day_cache: dict[int, tuple[int, int]] = {}
@@ -4222,9 +4321,13 @@ def _validate_idempotency(
             elif path == "/advisories" and status == 201:
                 parsed = validate_advisory_body(body)
                 advisory_success_list.append(parsed["advisory_id"])
+                advisory_pub_accept[parsed["advisory_id"]] = record.get(
+                    "accept_seq", 0
+                )
             elif _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path) and status == 200:
                 match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
                 exploited_success_list.append(match.group(1))
+                exploit_accept[match.group(1)] = record.get("accept_seq", 0)
             elif _ADVISORY_AMENDMENTS_PATH_RE.fullmatch(path) and status == 200:
                 match = _ADVISORY_AMENDMENTS_PATH_RE.fullmatch(path)
                 response_advisory = record["response_body"]["advisory"]
@@ -4234,13 +4337,18 @@ def _validate_idempotency(
                         response_advisory["amended_day"],
                         _ranges_signature(response_advisory["ranges"]),
                         response_advisory["severity"],
+                        record["accept_seq"],
                     )
                 )
             elif _ADVISORY_WITHDRAWAL_PATH_RE.fullmatch(path) and status == 200:
                 match = _ADVISORY_WITHDRAWAL_PATH_RE.fullmatch(path)
                 parsed_withdrawal = validate_withdrawal_body(body)
                 withdrawal_success_list.append(
-                    (match.group(1), parsed_withdrawal["day"])
+                    (
+                        match.group(1),
+                        parsed_withdrawal["day"],
+                        record["accept_seq"],
+                    )
                 )
             elif _SCAN_PATH_RE.fullmatch(path) and status == 200:
                 match = _SCAN_PATH_RE.fullmatch(path)
@@ -4253,6 +4361,10 @@ def _validate_idempotency(
                     )
                 )
                 scan_success_list.append((match.group(1), parsed["day"], packages_sig))
+                if "accept_seq" in record and "scan_event_seq" in record:
+                    scan_accept_by_event_seq[record["scan_event_seq"]] = record[
+                        "accept_seq"
+                    ]
             elif _CHANGE_PATH_RE.fullmatch(path) and status == 200:
                 match = _CHANGE_PATH_RE.fullmatch(path)
                 parsed = validate_change_body(body)
@@ -4262,6 +4374,15 @@ def _validate_idempotency(
                     parsed["day"],
                     view["criticality"],
                     tuple(view["windows"]),
+                )
+                change_accept_entries.append(
+                    (
+                        match.group(1),
+                        parsed["day"],
+                        view["criticality"],
+                        tuple(view["windows"]),
+                        record.get("accept_seq", 0),
+                    )
                 )
                 requirement = 0
                 if parsed["criticality"] is None:
@@ -4374,6 +4495,7 @@ def _validate_idempotency(
             amendment["day"],
             _ranges_signature(amendment["ranges"]),
             amendment["severity"],
+            amendment["accept_seq"],
         )
         for amendment in amendments
     )
@@ -4382,11 +4504,60 @@ def _validate_idempotency(
             "amendments and idempotency success records disagree"
         )
     withdrawal_history_signatures = sorted(
-        (withdrawal["advisory_id"], withdrawal["day"]) for withdrawal in withdrawals
+        (withdrawal["advisory_id"], withdrawal["day"], withdrawal["accept_seq"])
+        for withdrawal in withdrawals
     )
     if sorted(withdrawal_success_list) != withdrawal_history_signatures:
         raise validation_error(
             "withdrawals and idempotency success records disagree"
+        )
+    for advisory_id, advisory in advisories.items():
+        if advisory_id not in advisory_pub_accept:
+            raise validation_error(
+                "advisory publication accept_seq is missing from success records"
+            )
+        if advisory["accept_seq"] != advisory_pub_accept[advisory_id]:
+            raise validation_error(
+                "advisory publication accept_seq disagrees with success records"
+            )
+        if advisory["exploited_day"] is None:
+            if advisory["exploited_accept_seq"] is not None or advisory_id in exploit_accept:
+                raise validation_error(
+                    "unexploited advisory has exploit acceptance context"
+                )
+        else:
+            if advisory_id not in exploit_accept:
+                raise validation_error(
+                    "exploited advisory has no exploit success record"
+                )
+            if advisory["exploited_accept_seq"] != exploit_accept[advisory_id]:
+                raise validation_error(
+                    "exploited_accept_seq disagrees with exploit success record"
+                )
+    for scan in scans:
+        event_seq_value = scan["event_seq"]
+        if event_seq_value in scan_accept_by_event_seq:
+            if scan["accept_seq"] != scan_accept_by_event_seq[event_seq_value]:
+                raise validation_error(
+                    "scan accept_seq disagrees with scan success record"
+                )
+        elif scan["accept_seq"] != 0:
+            raise validation_error(
+                "native scan is missing its acceptance context"
+            )
+    change_state_entries = sorted(
+        (
+            change["deployment_id"],
+            change["day"],
+            change["criticality"],
+            tuple(change["windows"]),
+            change["accept_seq"],
+        )
+        for change in changes
+    )
+    if sorted(change_accept_entries) != change_state_entries:
+        raise validation_error(
+            "change acceptance context disagrees with change history"
         )
 
     scan_history_sig = sorted(
@@ -5153,6 +5324,7 @@ class StateStore:
                 "scans",
                 "changes",
                 "releases",
+                "accept_seq",
             ):
                 history_dirty = True
         if summary_dirty:
