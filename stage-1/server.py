@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import traceback
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -13,6 +14,8 @@ from exposure import api
 from exposure.errors import ApiError, validation_error
 from exposure.jsonio import json_bytes
 from exposure.state import StateStore
+
+MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
 class ExposureHTTPServer(ThreadingHTTPServer):
@@ -32,50 +35,122 @@ class ExposureHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
 
+    def __getattr__(self, name: str):
+        if name.startswith("do_") and len(name) > 3:
+            method = name[3:]
+            return lambda: self._handle(method)
+        raise AttributeError(name)
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        try:
+            status = int(code)
+        except (TypeError, ValueError):
+            status = 400
+        self.close_connection = True
+        if status == 501:
+            status = 404
+            code_text = "not_found"
+            message = "route not found"
+        elif status == 400:
+            code_text = "validation_failed"
+        elif status in (413, 414, 431):
+            code_text = "validation_failed"
+        else:
+            code_text = "http_error"
+        payload = json_bytes(
+            {
+                "error": {
+                    "code": code_text,
+                    "message": str(message or "HTTP request error"),
+                }
+            }
+        )
+        try:
+            reason = HTTPStatus(status).phrase
+        except ValueError:
+            reason = "Error"
+        try:
+            response = (
+                f"HTTP/1.1 {status} {reason}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            self.wfile.write(response)
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(payload)
+            self.wfile.flush()
+        except Exception:
+            self.close_connection = True
+
+    def _body_error(self, message: str) -> ApiError:
+        self.close_connection = True
+        return validation_error(message)
+
     def _read_chunked_body(self) -> bytes:
         data = bytearray()
         try:
             while True:
-                line = self.rfile.readline()
+                line = self.rfile.readline(1025)
                 if not line:
                     raise ValueError("unexpected EOF in chunked body")
-                size_text = line.split(b";", 1)[0].strip()
+                if len(line) > 1024 and not line.endswith(b"\n"):
+                    raise ValueError("chunk header line too long")
+                size_text = line.strip().split(b";", 1)[0]
+                if not size_text:
+                    raise ValueError("missing chunk size")
                 size = int(size_text, 16)
                 if size < 0:
                     raise ValueError("negative chunk size")
+                if len(data) + size > MAX_BODY_BYTES:
+                    raise ValueError("request body too large")
                 if size == 0:
-                    while True:
-                        trailer = self.rfile.readline()
+                    for _ in range(100):
+                        trailer = self.rfile.readline(1025)
                         if trailer in (b"\r\n", b"\n", b""):
                             break
+                    else:
+                        raise ValueError("too many chunk trailers")
                     break
                 chunk = self.rfile.read(size)
                 if len(chunk) != size:
                     raise ValueError("incomplete chunk")
                 data.extend(chunk)
-                ending = self.rfile.read(2)
-                if ending not in (b"\r\n", b"\n"):
+                if self.rfile.read(2) != b"\r\n":
                     raise ValueError("malformed chunk terminator")
         except Exception as exc:
-            raise validation_error(f"malformed request body: {exc}") from exc
+            raise self._body_error(f"malformed request body: {exc}") from exc
         return bytes(data)
 
     def _read_body(self) -> bytes:
-        transfer = self.headers.get("Transfer-Encoding")
-        if transfer is not None and "chunked" in transfer.lower():
+        transfer_values = self.headers.get_all("Transfer-Encoding") or []
+        length_values = self.headers.get_all("Content-Length") or []
+        if len(length_values) > 1:
+            raise self._body_error("multiple Content-Length headers")
+        if len(transfer_values) > 1:
+            raise self._body_error("multiple Transfer-Encoding headers")
+        if transfer_values:
+            if length_values:
+                raise self._body_error("conflicting Transfer-Encoding and Content-Length")
+            if transfer_values[0].lower().strip() != "chunked":
+                raise self._body_error("unsupported Transfer-Encoding")
             return self._read_chunked_body()
-        length_header = self.headers.get("Content-Length")
-        if length_header is None:
+        if not length_values:
             return b""
+        length_header = length_values[0].strip()
         try:
             length = int(length_header)
         except ValueError as exc:
-            raise validation_error("invalid Content-Length") from exc
+            raise self._body_error("invalid Content-Length") from exc
         if length < 0:
-            raise validation_error("invalid Content-Length")
+            raise self._body_error("invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise self._body_error("request body too large")
         if length == 0:
             return b""
         data = self.rfile.read(length)
+        if len(data) != length:
+            raise self._body_error("incomplete request body")
         return data
 
     def _route(
