@@ -24,6 +24,7 @@ from .validation import (
     validate_id,
     validate_int_range,
     validate_package,
+    validate_plan_body,
     validate_ranges,
     validate_release_body,
     validate_scan_body,
@@ -85,6 +86,8 @@ _CHANGE_KEYS = (
 )
 _EXPOSURE_KEYS = ("deployment_id", "advisory_id", "opened_day", "fix_by", "version")
 _TOKEN_CHANGE_KEYS = ("role", "team_id", "old_token", "new_token", "day")
+_PLAN_KEYS = ("day", "slots", "upgrades")
+_PLAN_UPGRADE_KEYS = ("deployment_id", "package", "version")
 _IDEMPOTENCY_RECORD_KEYS = (
     "path",
     "request_body",
@@ -706,6 +709,115 @@ def _validate_exposures(
         }
     return exposures
 
+def _validate_plans(
+    raw: Any,
+    deployments: dict[str, dict],
+    release_pairs: set[tuple[str, str]],
+    release_days: dict[tuple[str, str], int],
+    scans: list[dict],
+    changes: list[dict],
+    highest_day: int,
+) -> dict[str, dict]:
+    if type(raw) is not dict:
+        raise validation_error("state.plans must be an object")
+    plans: dict[str, dict] = {}
+    state_cache: dict[str, tuple[list[list[int]], list[dict[str, str]]]] = {}
+
+    def deployment_states_at(deployment_id: str, day: int):
+        cache_key = f"{deployment_id}/{day}"
+        cached = state_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        dep_changes = [c for c in changes if c["deployment_id"] == deployment_id]
+        if dep_changes:
+            windows = list(dep_changes[0]["previous_windows"])
+        else:
+            windows = list(deployments[deployment_id]["windows"])
+        for change in dep_changes:
+            if change["day"] < day:
+                windows = list(change["windows"])
+        possible_windows = [windows]
+        for change in dep_changes:
+            if change["day"] == day:
+                possible_windows.append(list(change["windows"]))
+
+        dep_scans = [s for s in scans if s["deployment_id"] == deployment_id]
+        baseline: dict[str, str] = {}
+        for scan in dep_scans:
+            if scan["day"] < day:
+                baseline = {item["package"]: item["version"] for item in scan["packages"]}
+        possible_packages = [baseline]
+        for scan in dep_scans:
+            if scan["day"] == day:
+                possible_packages.append(
+                    {item["package"]: item["version"] for item in scan["packages"]}
+                )
+        result = (possible_windows, possible_packages)
+        state_cache[cache_key] = result
+        return result
+
+    for key, item in raw.items():
+        if type(key) is not str or not key.isdigit():
+            raise validation_error("state.plans keys must be canonical non-negative day strings")
+        if len(key) > 1 and key.startswith("0"):
+            raise validation_error("state.plans keys must be canonical non-negative day strings")
+        key_day = int(key)
+        field = f"state.plans[{key}]"
+        require_object(item, _PLAN_KEYS, field=field)
+        day = validate_day(item["day"], f"{field}.day")
+        if day != key_day:
+            raise validation_error(f"{field}.day must match its map key")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        slots = validate_int_range(item["slots"], 0, 1000, f"{field}.slots")
+        raw_upgrades = item["upgrades"]
+        if type(raw_upgrades) is not list:
+            raise validation_error(f"{field}.upgrades must be a list")
+        if len(raw_upgrades) > slots:
+            raise validation_error(f"{field}.upgrades has more entries than slots")
+        upgrades = []
+        seen_pairs = set()
+        for index, upgrade in enumerate(raw_upgrades):
+            sub = f"{field}.upgrades[{index}]"
+            require_object(upgrade, _PLAN_UPGRADE_KEYS, field=sub)
+            deployment_id = validate_id(upgrade["deployment_id"], f"{sub}.deployment_id")
+            if deployment_id not in deployments:
+                raise validation_error(f"{sub}.deployment_id references unknown deployment")
+            package = validate_package(upgrade["package"], f"{sub}.package")
+            version = validate_version(upgrade["version"], f"{sub}.version")
+            if (package, version) not in release_pairs:
+                raise validation_error(f"{sub} references an unreleased package version")
+            if release_days[(package, version)] > day:
+                raise validation_error(f"{sub} uses a version released after the plan day")
+            pair = (deployment_id, package)
+            if pair in seen_pairs:
+                raise validation_error(f"{sub} duplicates a deployment/package upgrade")
+            seen_pairs.add(pair)
+            possible_windows, possible_packages = deployment_states_at(deployment_id, day)
+            if not any((day % 7) in windows for windows in possible_windows):
+                raise validation_error(f"{sub} deployment windows do not include plan day")
+            target = version_tuple(version)
+            eligible = False
+            for packages in possible_packages:
+                running = packages.get(package)
+                if running is not None and target > version_tuple(running):
+                    eligible = True
+                    break
+            if not eligible:
+                raise validation_error(
+                    f"{sub} is not a newer version of a package the deployment ran on the plan day"
+                )
+            upgrades.append(
+                {
+                    "deployment_id": deployment_id,
+                    "package": package,
+                    "version": version,
+                }
+            )
+        plans[key] = {"day": day, "slots": slots, "upgrades": upgrades}
+    return plans
+
+
 def _validate_token_changes(
     raw: Any,
     teams: dict[str, dict],
@@ -944,6 +1056,7 @@ def _validate_idempotency_record(
     advisories: dict[str, dict],
     scans: list[dict],
     changes: list[dict],
+    plans: dict[str, dict],
     used_tokens: set[str],
     highest_day: int,
 ) -> None:
@@ -1231,6 +1344,38 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
         return
 
+    if path == "/plans":
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path /plans is only reachable by ops")
+        parsed = validate_plan_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /plans")
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /plans")
+        if status == 201:
+            require_object(response_body, ("plan",), field=f"{field}.response_body")
+            plan = response_body["plan"]
+            expected_plan = plans.get(str(parsed["day"]))
+            if expected_plan is None:
+                raise validation_error(f"{field} plan success record has no matching plan")
+            if type(plan) is not dict or plan != expected_plan:
+                raise validation_error(f"{field} plan response does not match stored plan")
+            if parsed["slots"] != expected_plan["slots"]:
+                raise validation_error(f"{field} plan request slots do not match stored plan")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_planned"):
+                raise validation_error(f"{field} 409 response code is invalid for /plans")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "already_planned" and str(parsed["day"]) not in plans:
+                raise validation_error(f"{field} already_planned record has no matching plan")
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        return
+
     raise validation_error(f"{field}.path is not a supported idempotent endpoint")
 
 
@@ -1243,6 +1388,7 @@ def _validate_idempotency(
     advisories: dict[str, dict],
     scans: list[dict],
     changes: list[dict],
+    plans: dict[str, dict],
     token_changes: list[dict],
     used_tokens: set[str],
     highest_day: int,
@@ -1257,6 +1403,7 @@ def _validate_idempotency(
     exploited_success_list = []
     scan_success_list = []
     change_success_groups: dict[tuple, list[int]] = {}
+    plan_success_days = []
 
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
@@ -1287,6 +1434,7 @@ def _validate_idempotency(
                 advisories,
                 scans,
                 changes,
+                plans,
                 used_tokens,
                 highest_day,
             )
@@ -1333,6 +1481,9 @@ def _validate_idempotency(
                 if parsed["windows"] is None:
                     requirement |= 2
                 change_success_groups.setdefault(group_key, []).append(requirement)
+            elif path == "/plans" and status == 201:
+                parsed = validate_plan_body(body)
+                plan_success_days.append(parsed["day"])
         idempotency[caller_key] = new_scope
 
     token_success = set(token_success_list)
@@ -1417,6 +1568,10 @@ def _validate_idempotency(
         cap_counts[3] -= req_counts[2]
         if req_counts[0] > sum(cap_counts):
             raise validation_error("change request omitted fields do not match prior values")
+    if len(set(plan_success_days)) != len(plan_success_days):
+        raise validation_error("duplicate plan success records")
+    if {str(day) for day in plan_success_days} != set(plans.keys()):
+        raise validation_error("plans and idempotency success records disagree")
     return idempotency
 
 
@@ -1467,12 +1622,11 @@ def validate_state(state: Any) -> dict:
     scans = _validate_scans(state["scans"], deployments, release_pairs, highest_day)
     changes = _validate_changes(state["changes"], deployments, highest_day)
 
-    if type(state["plans"]) is not dict or state["plans"] != {}:
-        raise validation_error("state.plans must be an empty object in this format")
-
     if not initialized:
         if highest_day != 0:
             raise validation_error("uninitialized state must have highest_day 0")
+        if type(state["plans"]) is not dict or state["plans"] != {}:
+            raise validation_error("uninitialized state must have empty plans")
         if teams or deployments or releases or advisories or scans or changes:
             raise validation_error("uninitialized state must not contain teams or records")
         if type(state["used_tokens"]) is not list or state["used_tokens"] != []:
@@ -1486,6 +1640,15 @@ def validate_state(state: Any) -> dict:
         state["exposures"] = {}
         return state
 
+    plans = _validate_plans(
+        state["plans"],
+        deployments,
+        release_pairs,
+        {(r["package"], r["version"]): r["day"] for r in releases},
+        scans,
+        changes,
+        highest_day,
+    )
     _validate_event_timeline(advisories, scans)
     token_changes, used_list, used_set = _validate_token_changes(
         state["token_changes"], teams, role_tokens, highest_day, state["used_tokens"]
@@ -1507,6 +1670,8 @@ def validate_state(state: Any) -> dict:
         max_recorded_day = max(max_recorded_day, scan["day"])
     for change in changes:
         max_recorded_day = max(max_recorded_day, change["day"])
+    for plan in plans.values():
+        max_recorded_day = max(max_recorded_day, plan["day"])
     if highest_day != max_recorded_day:
         raise validation_error("state.highest_day does not match the highest recorded day")
 
@@ -1519,6 +1684,7 @@ def validate_state(state: Any) -> dict:
         advisories,
         scans,
         changes,
+        plans,
         token_changes,
         used_set,
         highest_day,
@@ -1531,6 +1697,7 @@ def validate_state(state: Any) -> dict:
     state["changes"] = changes
     state["token_changes"] = token_changes
     state["exposures"] = exposures
+    state["plans"] = plans
     state["idempotency"] = idempotency
     return state
 

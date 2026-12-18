@@ -248,3 +248,9 @@ def validate_change_body(body: Any) -> dict:
         windows = validate_windows(body["windows"], "windows")
     return {"day": day, "criticality": criticality, "windows": windows}
 
+
+def validate_plan_body(body: Any) -> dict:
+    require_object(body, ("day", "slots"))
+    day = validate_day(body["day"], "day")
+    slots = validate_int_range(body["slots"], 0, 1000, "slots")
+    return {"day": day, "slots": slots}

@@ -22,10 +22,12 @@ from .validation import (
     validate_day,
     validate_exploited_body,
     validate_id,
+    validate_plan_body,
     validate_release_body,
     validate_scan_body,
     validate_token_body,
     version_in_ranges,
+    version_tuple,
 )
 
 _ADVISORY_EXPLOITED_PATH = re.compile(r"^/advisories/([^/]*)/exploited$")
@@ -608,6 +610,164 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
     return 200, json_bytes({"exposures": views, "has_more": len(exposures) > limit})
 
 
+def _plan_view(plan: dict) -> dict:
+    return {
+        "day": plan["day"],
+        "slots": plan["slots"],
+        "upgrades": [dict(upgrade) for upgrade in plan["upgrades"]],
+    }
+
+
+def _select_plan_upgrades(state: dict, day: int, slots: int) -> list[dict]:
+    if slots <= 0:
+        return []
+    release_versions: dict[str, list[tuple[tuple[int, int, int], str]]] = {}
+    for release in state["releases"]:
+        release_versions.setdefault(release["package"], []).append(
+            (version_tuple(release["version"]), release["version"])
+        )
+    for versions in release_versions.values():
+        versions.sort(key=lambda item: item[0])
+
+    advisory_ranges: dict[str, list[tuple]] = {}
+    for advisory_id, advisory in state["advisories"].items():
+        parsed_ranges = []
+        for rng in advisory["ranges"]:
+            intro = None if rng["introduced"] is None else version_tuple(rng["introduced"])
+            fixed = None if rng["fixed"] is None else version_tuple(rng["fixed"])
+            parsed_ranges.append((intro, fixed))
+        advisory_ranges[advisory_id] = parsed_ranges
+
+    deployments = state["deployments"]
+    advisories = state["advisories"]
+    day_mod = day % 7
+    closing_cache: dict[tuple[str, str], str | None] = {}
+    candidates = []
+    for exposure in state["exposures"].values():
+        deployment_id = exposure["deployment_id"]
+        advisory_id = exposure["advisory_id"]
+        deployment = deployments[deployment_id]
+        if day_mod not in deployment["windows"]:
+            continue
+        advisory = advisories[advisory_id]
+        running_version = exposure["version"]
+        cache_key = (advisory_id, running_version)
+        if cache_key in closing_cache:
+            closing_version = closing_cache[cache_key]
+        else:
+            ranges = advisory_ranges[advisory_id]
+            running_tuple = version_tuple(running_version)
+            closing_version = None
+            for released_tuple, released_text in release_versions.get(advisory["package"], []):
+                if released_tuple <= running_tuple:
+                    continue
+                inside = False
+                for intro, fixed in ranges:
+                    if (intro is None or released_tuple >= intro) and (
+                        fixed is None or released_tuple < fixed
+                    ):
+                        inside = True
+                        break
+                if not inside:
+                    closing_version = released_text
+                    break
+            closing_cache[cache_key] = closing_version
+        if closing_version is None:
+            continue
+        weight = deployment["criticality"] * advisory["severity"]
+        if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day:
+            weight *= 10
+        if day > exposure["fix_by"]:
+            weight *= 5
+        candidates.append(
+            (
+                -weight,
+                deployment_id,
+                advisory_id,
+                advisory["package"],
+                closing_version,
+            )
+        )
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    selected = set()
+    upgrades = []
+    for _, deployment_id, _, package, closing_version in candidates:
+        if len(upgrades) >= slots:
+            break
+        pair = (deployment_id, package)
+        if pair in selected:
+            continue
+        selected.add(pair)
+        upgrades.append(
+            {
+                "deployment_id": deployment_id,
+                "package": package,
+                "version": closing_version,
+            }
+        )
+    return upgrades
+
+
+def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes):
+    state = store.state
+
+    def state_action(caller, parsed, context, tx):
+        day = parsed["day"]
+        slots = parsed["slots"]
+        if str(day) in state["plans"]:
+            raise conflict("already_planned", "a plan already exists for this day")
+        upgrades = _select_plan_upgrades(state, day, slots)
+        plan = {"day": day, "slots": slots, "upgrades": upgrades}
+        tx.set(["plans", str(day)], plan)
+        tx.accept_day(day, 201)
+        return 201, {"plan": _plan_view(plan)}
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("ops",),
+        validate_body=validate_plan_body,
+        state_action=state_action,
+    )
+
+
+def _handle_summary(store: StateStore, headers: Any):
+    state = store.state
+    caller = authenticate(state, headers)
+    require_may(caller, ("ops",))
+    day = state["highest_day"]
+    exposures = state["exposures"]
+    deployments = state["deployments"]
+    advisories = state["advisories"]
+    overdue = 0
+    exploited_open = 0
+    risk = 0
+    for exposure in exposures.values():
+        advisory = advisories[exposure["advisory_id"]]
+        is_overdue = day > exposure["fix_by"]
+        is_exploited = advisory["exploited_day"] is not None
+        if is_overdue:
+            overdue += 1
+        if is_exploited:
+            exploited_open += 1
+        weight = deployments[exposure["deployment_id"]]["criticality"] * advisory["severity"]
+        if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day:
+            weight *= 10
+        if is_overdue:
+            weight *= 5
+        risk += weight
+    response = {
+        "day": day,
+        "open_exposures": len(exposures),
+        "overdue": overdue,
+        "exploited_open": exploited_open,
+        "risk": risk,
+    }
+    return 200, json_bytes(response)
+
+
 def dispatch(
     store: StateStore,
     method: str,
@@ -654,6 +814,10 @@ def dispatch(
     if method == "GET" and match is not None:
         return _handle_get_deployment(store, headers, match.group(1))
 
+    if method == "POST" and path == "/plans":
+        return _handle_plans(store, headers, path, body_bytes)
+    if method == "GET" and path == "/summary":
+        return _handle_summary(store, headers)
     if method == "GET" and path == "/exposures":
         return _handle_exposures(store, headers, query)
 
