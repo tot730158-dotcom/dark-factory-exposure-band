@@ -890,6 +890,17 @@ class PlanPersistenceImportTests(W4Base):
             body=recompute_checksum(forged_state2),
         )
         self.assert_422(st, payload)
+        # Wrong-type context entries are validation failures, never 500.
+        for bad_list in [[["B"]], [{"id": "B"}], [1, "B"], [None], "B", 1, None]:
+            forged_state3 = copy.deepcopy(doc2["state"])
+            forged_state3["idempotency"]["ops"]["plan-before-exploit"][
+                "plan_exploited_advisories"
+            ] = bad_list
+            st, payload = api_call(
+                fresh2.port, "POST", "/_test/import",
+                body=recompute_checksum(forged_state3),
+            )
+            self.assert_422(st, payload)
 
     def test_forged_plan_rule4_partial_empty_and_reversed_order(self):
         self.reset(deployments=[

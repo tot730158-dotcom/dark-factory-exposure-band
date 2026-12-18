@@ -1487,12 +1487,24 @@ def _validate_idempotency_record(
         if status == 201:
             require_object(response_body, ("plan",), field=f"{field}.response_body")
             plan = response_body["plan"]
-            if plan_exploited != sorted(set(plan_exploited)):
-                raise validation_error(
-                    f"{field}.plan_exploited_advisories must be sorted and unique"
-                )
+            seen_exploited = set()
+            last_exploited = None
             for advisory_id in plan_exploited:
+                if type(advisory_id) is not str:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories entries must be strings"
+                    )
                 validate_id(advisory_id, f"{field}.plan_exploited_advisories")
+                if advisory_id in seen_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be unique"
+                    )
+                if last_exploited is not None and advisory_id < last_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be sorted"
+                    )
+                seen_exploited.add(advisory_id)
+                last_exploited = advisory_id
                 advisory = advisories.get(advisory_id)
                 if advisory is None or advisory["exploited_day"] is None:
                     raise validation_error(
