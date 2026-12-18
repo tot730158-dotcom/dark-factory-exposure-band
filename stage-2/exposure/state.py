@@ -560,6 +560,22 @@ def _validate_deployments(
                 raise validation_error(f"{field}.last_scan_day exceeds highest_day")
         if last_scan_day is None and packages:
             raise validation_error(f"{field} has packages but null last_scan_day")
+        if last_scan_day is not None:
+            for package_item in packages:
+                release = _find_release(
+                    release_catalog,
+                    package_item["ecosystem"],
+                    package_item["package"],
+                    package_item["version"],
+                )
+                if release is None:
+                    raise validation_error(
+                        f"{field}.packages references an unreleased package version"
+                    )
+                if release["day"] > last_scan_day:
+                    raise validation_error(
+                        f"{field}.packages references a version released after the latest scan"
+                    )
         deployments[deployment_id] = {
             "deployment_id": deployment_id,
             "team_id": team_id,
@@ -604,6 +620,21 @@ def _validate_scans(
         packages = _validate_package_list(
             item["packages"], f"{field}.packages", release_catalog, require_sorted=True
         )
+        for package_item in packages:
+            release = _find_release(
+                release_catalog,
+                package_item["ecosystem"],
+                package_item["package"],
+                package_item["version"],
+            )
+            if release is None:
+                raise validation_error(
+                    f"{field}.packages references an unreleased package version"
+                )
+            if release["day"] > day:
+                raise validation_error(
+                    f"{field}.packages references a version released after the scan day"
+                )
         source = item["source"]
         if type(source) is not str or source != "direct":
             raise validation_error(f"{field}.source must be 'direct' in this format")
@@ -1050,6 +1081,51 @@ def _validate_plan_policies(
     freezes: list[dict],
 ) -> None:
     max_event_seq = len(scans) + len(advisories)
+    release_index_by_key: dict[tuple, int] = {}
+    for index, release in enumerate(releases):
+        release_index_by_key[
+            (
+                release["ecosystem"],
+                release["package"],
+                parse_version(release["ecosystem"], release["version"]),
+            )
+        ] = index
+    scan_release_max_by_seq: dict[int, int] = {}
+    for scan in scans:
+        scan_max = -1
+        for package_item in scan["packages"]:
+            release_key = (
+                package_item["ecosystem"],
+                package_item["package"],
+                parse_version(package_item["ecosystem"], package_item["version"]),
+            )
+            release_index = release_index_by_key.get(release_key)
+            if release_index is None:
+                raise validation_error("scan package release is missing from release history")
+            if release_index > scan_max:
+                scan_max = release_index
+        scan_release_max_by_seq[scan["event_seq"]] = scan_max
+    scan_prefix_release_max = [-1] * (max_event_seq + 1)
+    running_max = -1
+    for event_seq_value in range(1, max_event_seq + 1):
+        candidate = scan_release_max_by_seq.get(event_seq_value, -1)
+        if candidate > running_max:
+            running_max = candidate
+        scan_prefix_release_max[event_seq_value] = running_max
+    yank_prefix_release_max: list[int] = []
+    running_max = -1
+    for yank in yanks:
+        release_key = (
+            yank["ecosystem"],
+            yank["package"],
+            parse_version(yank["ecosystem"], yank["version"]),
+        )
+        release_index = release_index_by_key.get(release_key)
+        if release_index is None:
+            raise validation_error("yank release is missing from release history")
+        if release_index > running_max:
+            running_max = release_index
+        yank_prefix_release_max.append(running_max)
     first_change_by_dep: dict[str, dict] = {}
     for change in changes:
         first_change_by_dep.setdefault(change["deployment_id"], change)
@@ -1144,6 +1220,27 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} exploited context conflicts with exploit day ordering"
             )
+        if scan_prefix_release_max[event_seq] >= release_count:
+            raise validation_error(
+                f"plan {key} event context requires a same-day release accepted after the plan context"
+            )
+        if yank_count > 0 and yank_prefix_release_max[yank_count - 1] >= release_count:
+            raise validation_error(
+                f"plan {key} yank context requires a same-day release accepted after the plan context"
+            )
+        for advisory_id in exploited_set:
+            advisory = advisories.get(advisory_id)
+            if advisory is None:
+                raise validation_error(
+                    f"plan {key} exploited context references an unknown advisory"
+                )
+            if (
+                advisory["published_day"] == day
+                and advisory["event_seq"] > event_seq
+            ):
+                raise validation_error(
+                    f"plan {key} exploited context conflicts with same-day advisory publication context"
+                )
         if plan["slots"] == 0:
             if plan["upgrades"] != []:
                 raise validation_error(
@@ -1355,7 +1452,77 @@ def _validate_advisory_response(response_body: Any, field: str) -> dict:
     require_object(response_body, ("advisory",), field=field)
     advisory = response_body["advisory"]
     require_object(advisory, _ADVISORY_RESPONSE_KEYS, field=f"{field}.advisory")
-    return advisory
+    advisory_id = validate_id(advisory["advisory_id"], f"{field}.advisory.advisory_id")
+    ecosystem = validate_ecosystem(advisory["ecosystem"], f"{field}.advisory.ecosystem")
+    package = validate_package(advisory["package"], f"{field}.advisory.package")
+    ranges = validate_ranges(advisory["ranges"], ecosystem, f"{field}.advisory.ranges")
+    severity = validate_int_range(advisory["severity"], 0, 100, f"{field}.advisory.severity")
+    likelihood = validate_int_range(advisory["likelihood"], 0, 1000, f"{field}.advisory.likelihood")
+    published_day = validate_day(advisory["published_day"], f"{field}.advisory.published_day")
+    exploited_day = advisory["exploited_day"]
+    if exploited_day is not None:
+        exploited_day = validate_day(exploited_day, f"{field}.advisory.exploited_day")
+    return {
+        "advisory_id": advisory_id,
+        "ecosystem": ecosystem,
+        "package": package,
+        "ranges": ranges,
+        "severity": severity,
+        "likelihood": likelihood,
+        "published_day": published_day,
+        "exploited_day": exploited_day,
+    }
+
+
+def _validate_release_response(response_body: Any, field: str) -> dict:
+    require_object(response_body, ("release",), field=field)
+    rel = response_body["release"]
+    require_object(
+        rel,
+        ("ecosystem", "package", "version", "day"),
+        field=f"{field}.release",
+    )
+    ecosystem = validate_ecosystem(rel["ecosystem"], f"{field}.release.ecosystem")
+    package = validate_package(rel["package"], f"{field}.release.package")
+    version = validate_version(rel["version"], ecosystem, f"{field}.release.version")
+    day = validate_day(rel["day"], f"{field}.release.day")
+    return {"ecosystem": ecosystem, "package": package, "version": version, "day": day}
+
+
+def _validate_plan_response(response_body: Any, field: str) -> dict:
+    require_object(response_body, ("plan",), field=field)
+    plan = response_body["plan"]
+    require_object(plan, ("day", "slots", "upgrades"), field=f"{field}.plan")
+    day = validate_day(plan["day"], f"{field}.plan.day")
+    slots = validate_int_range(plan["slots"], 0, 1000, f"{field}.plan.slots")
+    raw_upgrades = plan["upgrades"]
+    if type(raw_upgrades) is not list:
+        raise validation_error(f"{field}.plan.upgrades must be a list")
+    upgrades = []
+    for index, upgrade in enumerate(raw_upgrades):
+        sub = f"{field}.plan.upgrades[{index}]"
+        require_object(
+            upgrade,
+            ("deployment_id", "ecosystem", "package", "version"),
+            field=sub,
+        )
+        upgrades.append(
+            {
+                "deployment_id": validate_id(
+                    upgrade["deployment_id"], f"{sub}.deployment_id"
+                ),
+                "ecosystem": validate_ecosystem(
+                    upgrade["ecosystem"], f"{sub}.ecosystem"
+                ),
+                "package": validate_package(upgrade["package"], f"{sub}.package"),
+                "version": validate_version(
+                    upgrade["version"],
+                    upgrade["ecosystem"],
+                    f"{sub}.version",
+                ),
+            }
+        )
+    return {"day": day, "slots": slots, "upgrades": upgrades}
 
 
 def _validate_deployment_response(
@@ -2477,11 +2644,30 @@ def _validate_idempotency_record(
             token_obj = response_body["token"]
             if parsed["kind"] == "role":
                 require_object(token_obj, ("role", "day"), field=f"{field}.response_body.token")
-                if token_obj["role"] != parsed["role"] or token_obj["day"] != parsed["day"]:
+                if (
+                    type(token_obj["role"]) is not str
+                    or token_obj["role"] != parsed["role"]
+                ):
+                    raise validation_error(f"{field} token response does not match request")
+                if (
+                    validate_day(token_obj["day"], f"{field}.response_body.token.day")
+                    != parsed["day"]
+                ):
                     raise validation_error(f"{field} token response does not match request")
             else:
                 require_object(token_obj, ("team_id", "day"), field=f"{field}.response_body.token")
-                if token_obj["team_id"] != parsed["team_id"] or token_obj["day"] != parsed["day"]:
+                if (
+                    validate_id(
+                        token_obj["team_id"],
+                        f"{field}.response_body.token.team_id",
+                    )
+                    != parsed["team_id"]
+                ):
+                    raise validation_error(f"{field} token response does not match request")
+                if (
+                    validate_day(token_obj["day"], f"{field}.response_body.token.day")
+                    != parsed["day"]
+                ):
                     raise validation_error(f"{field} token response does not match request")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         elif status == 404:
@@ -2514,12 +2700,8 @@ def _validate_idempotency_record(
         if status not in (201, 409):
             raise validation_error(f"{field}.status is invalid for /releases")
         if status == 201:
-            require_object(response_body, ("release",), field=f"{field}.response_body")
-            rel = response_body["release"]
-            require_object(
-                rel,
-                ("ecosystem", "package", "version", "day"),
-                field=f"{field}.response_body.release",
+            rel = _validate_release_response(
+                response_body, f"{field}.response_body"
             )
             if (
                 rel["ecosystem"] != parsed["ecosystem"]
@@ -2754,8 +2936,9 @@ def _validate_idempotency_record(
         if unreleased_pairs:
             raise validation_error(f"{field}.unreleased_pairs must be empty for /plans")
         if status == 201:
-            require_object(response_body, ("plan",), field=f"{field}.response_body")
-            plan = response_body["plan"]
+            plan = _validate_plan_response(
+                response_body, f"{field}.response_body"
+            )
             seen_exploited = set()
             last_exploited = None
             for advisory_id in plan_exploited:
@@ -2782,7 +2965,7 @@ def _validate_idempotency_record(
             expected_plan = plans.get(str(parsed["day"]))
             if expected_plan is None:
                 raise validation_error(f"{field} plan success record has no matching plan")
-            if type(plan) is not dict or plan != expected_plan:
+            if plan != expected_plan:
                 raise validation_error(f"{field} plan response does not match stored plan")
             if parsed["slots"] != expected_plan["slots"]:
                 raise validation_error(f"{field} plan request slots do not match stored plan")
@@ -2808,6 +2991,212 @@ def _validate_idempotency_record(
         return
 
     raise validation_error(f"{field}.path is not a supported idempotent endpoint")
+
+
+def _check_ordered_success_contexts(day_map: dict[int, list[tuple]]) -> None:
+    for day, entries in day_map.items():
+        ordered = sorted(entries, key=lambda item: item[0])
+        last_highest = None
+        for order_index, highest_day, _identity in ordered:
+            if last_highest is not None and highest_day < last_highest:
+                raise validation_error(
+                    "success request_highest_day order conflicts with accepted history"
+                )
+            last_highest = highest_day
+
+
+def _validate_success_context_order(
+    idempotency: dict,
+    releases: list[dict],
+    scans: list[dict],
+    changes: list[dict],
+    token_changes: list[dict],
+    advisories: dict[str, dict],
+    yanks: list[dict],
+    freezes: list[dict],
+) -> None:
+    records = [
+        record
+        for scope in idempotency.values()
+        for record in scope.values()
+    ]
+    release_index = {}
+    for index, release in enumerate(releases):
+        release_index[
+            (
+                release["ecosystem"],
+                release["package"],
+                release["version"],
+                release["day"],
+            )
+        ] = index
+    yank_index = {}
+    for index, yank in enumerate(yanks):
+        yank_index[
+            (
+                yank["ecosystem"],
+                yank["package"],
+                yank["version"],
+                yank["day"],
+            )
+        ] = index
+    token_index = {}
+    for index, change in enumerate(token_changes):
+        token_index[change["new_token"]] = index
+    advisory_event_seq = {
+        advisory_id: advisory["event_seq"]
+        for advisory_id, advisory in advisories.items()
+    }
+
+    def unique_record_indices(domain_records, key_builder):
+        counts: dict[tuple, int] = {}
+        for item in domain_records:
+            key = key_builder(item)
+            counts[key] = counts.get(key, 0) + 1
+        result = {}
+        for index, item in enumerate(domain_records):
+            key = key_builder(item)
+            if counts.get(key) == 1:
+                result[key] = index
+        return result
+
+    scan_index = unique_record_indices(
+        scans,
+        lambda scan: (
+            scan["deployment_id"],
+            scan["day"],
+            tuple(
+                (item["ecosystem"], item["package"], item["version"])
+                for item in scan["packages"]
+            ),
+        ),
+    )
+    change_index = unique_record_indices(
+        changes,
+        lambda change: (
+            change["deployment_id"],
+            change["day"],
+            change["criticality"],
+            tuple(change["windows"]),
+        ),
+    )
+    freeze_index = unique_record_indices(
+        freezes,
+        lambda freeze: (
+            freeze["deployment_id"],
+            freeze["from"],
+            freeze["until"],
+            freeze["day"],
+        ),
+    )
+
+    release_by_day: dict[int, list[tuple]] = {}
+    yank_by_day: dict[int, list[tuple]] = {}
+    token_by_day: dict[int, list[tuple]] = {}
+    advisory_by_day: dict[int, list[tuple]] = {}
+    scan_by_day: dict[int, list[tuple]] = {}
+    change_by_day: dict[int, list[tuple]] = {}
+    freeze_by_day: dict[int, list[tuple]] = {}
+
+    for record in records:
+        path = record["path"]
+        status = record["status"]
+        highest_day = record["request_highest_day"]
+        if path == "/releases" and status == 201:
+            parsed = validate_release_body(record["request_body"])
+            key = (
+                parsed["ecosystem"],
+                parsed["package"],
+                parsed["version"],
+                parsed["day"],
+            )
+            index = release_index.get(key)
+            if index is not None:
+                release_by_day.setdefault(parsed["day"], []).append(
+                    (index, highest_day, key)
+                )
+        elif path == "/yanks" and status == 200:
+            yank_obj = record["response_body"]["yank"]
+            key = (
+                yank_obj["ecosystem"],
+                yank_obj["package"],
+                yank_obj["version"],
+                yank_obj["day"],
+            )
+            index = yank_index.get(key)
+            if index is not None:
+                yank_by_day.setdefault(key[3], []).append((index, highest_day, key))
+        elif path == "/tokens" and status == 200:
+            parsed = validate_token_body(record["request_body"])
+            index = token_index.get(parsed["token"])
+            if index is not None:
+                token_by_day.setdefault(parsed["day"], []).append(
+                    (index, highest_day, parsed["token"])
+                )
+        elif path == "/advisories" and status == 201:
+            parsed = validate_advisory_body(record["request_body"])
+            event_seq = advisory_event_seq.get(parsed["advisory_id"])
+            if event_seq is not None:
+                advisory_by_day.setdefault(parsed["day"], []).append(
+                    (event_seq, highest_day, parsed["advisory_id"])
+                )
+        elif _SCAN_PATH_RE.fullmatch(path) and status == 200:
+            match = _SCAN_PATH_RE.fullmatch(path)
+            parsed = validate_scan_body(record["request_body"])
+            key = (
+                match.group(1),
+                parsed["day"],
+                tuple(
+                    sorted(
+                        (item["ecosystem"], item["package"], item["version"])
+                        for item in parsed["packages"]
+                    )
+                ),
+            )
+            index = scan_index.get(key)
+            if index is not None:
+                scan_by_day.setdefault(parsed["day"], []).append(
+                    (index, highest_day, key)
+                )
+        elif _CHANGE_PATH_RE.fullmatch(path) and status == 200:
+            match = _CHANGE_PATH_RE.fullmatch(path)
+            parsed = validate_change_body(record["request_body"])
+            view = record["response_body"]["deployment"]
+            key = (
+                match.group(1),
+                parsed["day"],
+                view["criticality"],
+                tuple(view["windows"]),
+            )
+            index = change_index.get(key)
+            if index is not None:
+                change_by_day.setdefault(parsed["day"], []).append(
+                    (index, highest_day, key)
+                )
+        elif path == "/freezes" and status == 201:
+            freeze_obj = record["response_body"]["freeze"]
+            key = (
+                freeze_obj["deployment_id"],
+                freeze_obj["from"],
+                freeze_obj["until"],
+                freeze_obj["day"],
+            )
+            index = freeze_index.get(key)
+            if index is not None:
+                freeze_by_day.setdefault(key[3], []).append(
+                    (index, highest_day, key)
+                )
+
+    for day_map in (
+        release_by_day,
+        yank_by_day,
+        token_by_day,
+        advisory_by_day,
+        scan_by_day,
+        change_by_day,
+        freeze_by_day,
+    ):
+        _check_ordered_success_contexts(day_map)
 
 
 def _validate_idempotency(
@@ -3006,6 +3395,17 @@ def _validate_idempotency(
             raise validation_error(
                 "success request_highest_day distribution conflicts with accepted history"
             )
+
+    _validate_success_context_order(
+        idempotency,
+        releases,
+        scans,
+        changes,
+        token_changes,
+        advisories,
+        yanks,
+        freezes,
+    )
 
     token_success = set(token_success_list)
     if len(token_success) != len(token_success_list):

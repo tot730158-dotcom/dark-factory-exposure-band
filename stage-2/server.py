@@ -183,7 +183,10 @@ class ExposureHandler(BaseHTTPRequestHandler):
     def _handle(self, method: str) -> None:
         try:
             body = self._read_body()
-            split = urlsplit(self.path)
+            try:
+                split = urlsplit(self.path)
+            except ValueError as exc:
+                raise validation_error("malformed request target") from exc
             status, response_body, content_type = self._route(
                 method, split.path, split.query, body
             )

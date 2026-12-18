@@ -244,11 +244,13 @@ class DeliveryFilesTests(unittest.TestCase):
         for forbidden in ["pip install", "apt-get", "curl ", "wget "]:
             self.assertNotIn(forbidden, dockerfile)
         for needle in [
-            "docker build -t exposure-stage1 .",
-            "docker run -d --name exposure -p 8080:8080 -e PORT=8080 exposure-stage1",
+            "docker build -t exposure-stage2 .",
+            "docker run -d --name exposure-stage2 -p 8080:8080 -e PORT=8080 exposure-stage2",
             "curl -i http://127.0.0.1:8080/health",
-            "docker stop exposure",
-            "docker start exposure",
+            "curl -i http://127.0.0.1:8080/dashboard",
+            "docker stop exposure-stage2",
+            "docker start exposure-stage2",
+            "stage-2/",
             "PORT=8080 DATA_DIR=./data python3 -u server.py",
         ]:
             self.assertIn(needle, runmd)
