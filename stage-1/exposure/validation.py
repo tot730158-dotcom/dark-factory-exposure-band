@@ -1,0 +1,149 @@
+"""Validation helpers shared by request handlers, reset and import."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .errors import validation_error
+
+_VERSION_RE = re.compile(
+    r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})"
+)
+_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def is_int(value: Any) -> bool:
+    """True only for real integers; booleans are not integers."""
+    return type(value) is int
+
+
+def require_object(
+    value: Any,
+    required: tuple[str, ...] | list[str] | set[str],
+    optional: tuple[str, ...] | list[str] | set[str] = (),
+    field: str = "body",
+) -> dict:
+    if type(value) is not dict:
+        raise validation_error(f"{field} must be an object")
+    required_set = set(required)
+    allowed = required_set | set(optional)
+    missing = required_set - set(value.keys())
+    if missing:
+        raise validation_error(f"{field} is missing required field(s): {sorted(missing)}")
+    extra = set(value.keys()) - allowed
+    if extra:
+        raise validation_error(f"{field} has unexpected field(s): {sorted(extra)}")
+    return value
+
+
+def validate_id(value: Any, field: str = "id") -> str:
+    if type(value) is not str or _ID_RE.fullmatch(value) is None:
+        raise validation_error(f"{field} must match ^[A-Za-z0-9_.:-]{{1,64}}$")
+    return value
+
+
+def validate_package(value: Any, field: str = "package") -> str:
+    if type(value) is not str or _PACKAGE_RE.fullmatch(value) is None:
+        raise validation_error(f"{field} must match ^[a-z0-9][a-z0-9-]{{0,63}}$")
+    return value
+
+
+def validate_token(value: Any, field: str = "token") -> str:
+    if type(value) is not str or value == "":
+        raise validation_error(f"{field} must be a non-empty string")
+    return value
+
+
+def version_tuple(value: Any, field: str = "version") -> tuple[int, int, int]:
+    if type(value) is not str:
+        raise validation_error(f"{field} must be a version string")
+    match = _VERSION_RE.fullmatch(value)
+    if match is None:
+        raise validation_error(
+            f"{field} must be MAJOR.MINOR.PATCH with no leading zeros and at most 9 digits per component"
+        )
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def validate_version(value: Any, field: str = "version") -> str:
+    version_tuple(value, field)
+    return value
+
+
+def validate_range(value: Any, field: str = "range") -> dict:
+    require_object(value, ("introduced", "fixed"), field=field)
+    introduced = value["introduced"]
+    fixed = value["fixed"]
+    intro_t = None
+    fixed_t = None
+    if introduced is not None:
+        validate_version(introduced, f"{field}.introduced")
+        intro_t = version_tuple(introduced, f"{field}.introduced")
+    if fixed is not None:
+        validate_version(fixed, f"{field}.fixed")
+        fixed_t = version_tuple(fixed, f"{field}.fixed")
+    if intro_t is not None and fixed_t is not None and not (intro_t < fixed_t):
+        raise validation_error(f"{field}.introduced must be older than {field}.fixed")
+    return {"introduced": introduced, "fixed": fixed}
+
+
+def validate_ranges(value: Any, field: str = "ranges") -> list:
+    if type(value) is not list or not (1 <= len(value) <= 10):
+        raise validation_error(f"{field} must be a list of 1 to 10 ranges")
+    return [validate_range(item, f"{field}[{index}]") for index, item in enumerate(value)]
+
+
+def version_in_range(version: tuple[int, int, int] | str, rng: dict) -> bool:
+    current = version_tuple(version) if type(version) is str else version
+    introduced = rng.get("introduced")
+    fixed = rng.get("fixed")
+    if introduced is not None and current < version_tuple(introduced):
+        return False
+    if fixed is not None and not (current < version_tuple(fixed)):
+        return False
+    return True
+
+
+def version_in_ranges(version: tuple[int, int, int] | str, ranges: list) -> bool:
+    return any(version_in_range(version, rng) for rng in ranges)
+
+
+def validate_day(value: Any, field: str = "day") -> int:
+    if not is_int(value) or value < 0:
+        raise validation_error(f"{field} must be an integer >= 0")
+    return value
+
+
+def validate_int_range(value: Any, low: int, high: int, field: str) -> int:
+    if not is_int(value) or value < low or value > high:
+        raise validation_error(f"{field} must be an integer from {low} to {high}")
+    return value
+
+
+def validate_criticality(value: Any, field: str = "criticality") -> int:
+    return validate_int_range(value, 1, 5, field)
+
+
+def validate_windows(value: Any, field: str = "windows") -> list:
+    if type(value) is not list or len(value) == 0:
+        raise validation_error(f"{field} must be a non-empty list of distinct integers from 0 to 6")
+    seen = set()
+    result = []
+    for index, item in enumerate(value):
+        if not is_int(item) or item < 0 or item > 6:
+            raise validation_error(f"{field}[{index}] must be an integer from 0 to 6")
+        if item in seen:
+            raise validation_error(f"{field} must contain distinct values")
+        seen.add(item)
+        result.append(item)
+    return result
+
+
+def validate_optional_str(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise validation_error(f"{field} must be a string or null")
+    return value
