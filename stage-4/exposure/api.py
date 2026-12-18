@@ -1430,7 +1430,9 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
             state["yanks"],
         )
 
-    selector = store.get_plan_candidates(build_index)
+    selector = store.get_plan_candidates(
+        build_index, key=tuple(sorted(accepted_pairs))
+    )
     frozen = frozen_deployments_for_day(state["freezes"], day)
     return selector.select(day, slots, frozen)
 

@@ -5681,10 +5681,14 @@ class StateStore:
         if history_dirty:
             self._history_index = None
 
-    def get_plan_candidates(self, builder):
+    def get_plan_candidates(self, builder, key=()):
         if self._plan_candidates_cache is None:
-            self._plan_candidates_cache = builder()
-        return self._plan_candidates_cache
+            self._plan_candidates_cache = {}
+        cached = self._plan_candidates_cache.get(key)
+        if cached is None:
+            cached = builder()
+            self._plan_candidates_cache[key] = cached
+        return cached
 
     def sorted_exposure_keys(self) -> list[str]:
         if self._exposure_keys_cache is None:

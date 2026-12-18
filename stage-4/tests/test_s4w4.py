@@ -713,6 +713,23 @@ class PlanAcceptanceTests(Base):
         )
         self.assert_roundtrip()
 
+    def test_accepted_plan_day_cache_not_reused_for_expired_plan_day(self):
+        self.setup_exposed(advisory_day=2, scan_day=2, severity=90)
+        self.accept(day=10, until=15)
+        plan10 = self.client.post(
+            "/plans", "ops-token", {"day": 10, "slots": 1}, 201
+        )["plan"]
+        self.assertEqual(plan10["upgrades"], [])
+        # Acceptance expired on day 20; cache from day 10 must not hide the upgrade.
+        plan20 = self.client.post(
+            "/plans", "ops-token", {"day": 20, "slots": 1}, 201
+        )["plan"]
+        self.assertEqual(
+            [(u["deployment_id"], u["package"], u["version"]) for u in plan20["upgrades"]],
+            [("d1", "libz", "2.0.0")],
+        )
+        self.assert_roundtrip()
+
     def test_same_day_plan_and_acceptance_ordering(self):
         # Acceptance first, then plan on the same day: left off ranked list.
         self.setup_exposed(advisory_day=2, scan_day=2, severity=90)
