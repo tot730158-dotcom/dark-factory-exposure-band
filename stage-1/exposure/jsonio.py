@@ -52,3 +52,13 @@ def parse_json_object(raw: bytes) -> dict:
     if type(value) is not dict:
         raise validation_error("request body must be a JSON object")
     return value
+
+
+def json_bytes(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")

@@ -147,3 +147,58 @@ def validate_optional_str(value: Any, field: str) -> str | None:
     if type(value) is not str:
         raise validation_error(f"{field} must be a string or null")
     return value
+
+
+def validate_release_body(body: Any) -> dict:
+    require_object(body, ("package", "version", "day"))
+    package = validate_package(body["package"], "package")
+    version = validate_version(body["version"], "version")
+    day = validate_day(body["day"], "day")
+    return {"package": package, "version": version, "day": day}
+
+
+def validate_advisory_body(body: Any) -> dict:
+    require_object(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    advisory_id = validate_id(body["advisory_id"], "advisory_id")
+    package = validate_package(body["package"], "package")
+    ranges = validate_ranges(body["ranges"], "ranges")
+    severity = validate_int_range(body["severity"], 0, 100, "severity")
+    likelihood = validate_int_range(body["likelihood"], 0, 1000, "likelihood")
+    day = validate_day(body["day"], "day")
+    return {
+        "advisory_id": advisory_id,
+        "package": package,
+        "ranges": ranges,
+        "severity": severity,
+        "likelihood": likelihood,
+        "day": day,
+    }
+
+
+def validate_exploited_body(body: Any) -> dict:
+    require_object(body, ("day",))
+    return {"day": validate_day(body["day"], "day")}
+
+
+def validate_token_body(body: Any) -> dict:
+    if type(body) is not dict:
+        raise validation_error("body must be an object")
+    has_role = "role" in body
+    has_team = "team_id" in body
+    if has_role and has_team:
+        raise validation_error("body must name exactly one of role or team_id")
+    if has_role:
+        require_object(body, ("role", "token", "day"))
+        role = body["role"]
+        if type(role) is not str or role not in ("feed", "scanner"):
+            raise validation_error("role must be 'feed' or 'scanner'")
+        token = validate_token(body["token"], "token")
+        day = validate_day(body["day"], "day")
+        return {"kind": "role", "role": role, "token": token, "day": day}
+    if has_team:
+        require_object(body, ("team_id", "token", "day"))
+        team_id = validate_id(body["team_id"], "team_id")
+        token = validate_token(body["token"], "token")
+        day = validate_day(body["day"], "day")
+        return {"kind": "team", "team_id": team_id, "token": token, "day": day}
+    raise validation_error("body must name exactly one of role or team_id")

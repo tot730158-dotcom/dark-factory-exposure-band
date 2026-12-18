@@ -237,7 +237,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertIn("application/json", headers.get("Content-Type", ""))
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
-        status, _, body = http_request(server.port, "POST", "/releases", body={})
+        status, _, body = http_request(server.port, "POST", "/nope", body={})
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
         status, _, body = http_request(server.port, "POST", "/health", body={})
@@ -594,7 +594,7 @@ class AuthScaffoldTests(unittest.TestCase):
         auth.store_idempotency_response(state, caller, "key-1", "/plans", body, 201, {"plan": {}})
         self.assertEqual(
             auth.check_repeated_idempotency(state, caller, "key-1", "/plans", body),
-            (201, {"plan": {}}, False),
+            (201, {"plan": {}}),
         )
         self.assertApiError(
             lambda: auth.check_repeated_idempotency(
@@ -629,7 +629,7 @@ class AuthScaffoldTests(unittest.TestCase):
         self.assertEqual(body, {"day": 3})
         self.assertIsNone(pipeline.run_repeated_idempotency())
         auth.store_idempotency_response(state, caller, "k1", "/releases", body, 201, {"release": {}})
-        self.assertEqual(pipeline.run_repeated_idempotency(), (201, {"release": {}}, False))
+        self.assertEqual(pipeline.run_repeated_idempotency(), (201, {"release": {}}))
         self.assertEqual(pipeline.run_stale_time(3), 3)
 
         bad_pipeline = auth.EndpointPipeline(

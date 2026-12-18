@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -102,29 +101,25 @@ def validate_idempotency_key_header(headers: Any) -> str:
     return key
 
 
-def _body_signature(path: str, body: Any) -> str:
-    return canonical_json({"path": path, "body": body}).decode("utf-8")
-
-
 def check_repeated_idempotency(
     state: dict,
     caller: Caller,
     key: str,
     path: str,
     body: Any,
-) -> tuple[int, Any, bool] | None:
-    """Return (status, response_body, response_is_bytes) for a repeated key, else None.
+) -> tuple[int, Any] | None:
+    """Return (status, response_body) for a repeated key, else None.
 
-    Same key + same path + same body returns the first response. Same key with a
-    different body or path is 409 idempotency_key_reuse.
+    Same key + same path + semantically equal body returns the first response.
+    Same key with a different body or path is 409 idempotency_key_reuse.
     """
     scope = state.get("idempotency", {}).get(caller.key)
     if not scope or key not in scope:
         return None
     record = scope[key]
-    if record.get("path") != path or record.get("signature") != _body_signature(path, body):
+    if record.get("path") != path or canonical_json(record.get("request_body")) != canonical_json(body):
         raise conflict("idempotency_key_reuse", "idempotency key was used for a different request")
-    return (record["status"], record.get("body"), record.get("body_is_bytes", False))
+    return (record["status"], record["response_body"])
 
 
 def store_idempotency_response(
@@ -135,15 +130,13 @@ def store_idempotency_response(
     body: Any,
     status: int,
     response_body: Any,
-    body_is_bytes: bool = False,
 ) -> None:
     scope = state.setdefault("idempotency", {}).setdefault(caller.key, {})
     scope[key] = {
         "path": path,
-        "signature": _body_signature(path, body),
+        "request_body": body,
         "status": status,
-        "body": response_body,
-        "body_is_bytes": bool(body_is_bytes),
+        "response_body": response_body,
     }
 
 

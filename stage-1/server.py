@@ -3,25 +3,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from exposure.errors import ApiError, not_found, validation_error
-from exposure.jsonio import parse_json_object
+from exposure import api
+from exposure.errors import ApiError, validation_error
+from exposure.jsonio import json_bytes
 from exposure.state import StateStore
-
-
-def json_bytes(value: object) -> bytes:
-    return json.dumps(
-        value,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
 
 
 class ExposureHTTPServer(ThreadingHTTPServer):
@@ -87,25 +78,14 @@ class ExposureHandler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         return data
 
-    def _route(self, method: str, path: str, body: bytes) -> tuple[int, bytes | None]:
+    def _route(
+        self, method: str, path: str, query: str, body: bytes
+    ) -> tuple[int, bytes | None]:
         store = self.server.store
         if method == "GET" and path == "/health":
             return 200, json_bytes({"status": "ok"})
-        if method == "POST" and path == "/_test/reset":
-            parsed = parse_json_object(body)
-            with store.lock:
-                store.reset(parsed)
-            return 204, None
-        if method == "POST" and path == "/_test/import":
-            parsed = parse_json_object(body)
-            with store.lock:
-                store.import_document(parsed)
-            return 204, None
-        if method == "GET" and path == "/_test/export":
-            with store.lock:
-                data = store.export_bytes()
-            return 200, data
-        raise not_found("route not found")
+        with store.lock:
+            return api.dispatch(store, method, path, query, self.headers, body)
 
     def _send(self, status: int, body: bytes | None) -> None:
         self.send_response(status)
@@ -123,7 +103,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
             split = urlsplit(self.path)
-            status, response_body = self._route(method, split.path, body)
+            status, response_body = self._route(method, split.path, split.query, body)
             self._send(status, response_body)
         except ApiError as exc:
             self._send(exc.status, json_bytes(exc.envelope()))
