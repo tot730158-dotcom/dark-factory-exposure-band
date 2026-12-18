@@ -12,7 +12,7 @@ from typing import Any
 
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
-from .plans import compute_plan_upgrades
+from .plans import PlanCandidateIndex, build_candidate_index, compute_plan_upgrades
 from .validation import (
     fix_by_offset,
     is_int,
@@ -846,6 +846,8 @@ def _validate_plan_policies(
     first_change_by_dep: dict[str, dict] = {}
     for change in changes:
         first_change_by_dep.setdefault(change["deployment_id"], change)
+    exposure_sim_cache: dict[int, dict] = {}
+    candidate_index_cache: dict[tuple, PlanCandidateIndex] = {}
 
     for key, plan in plans.items():
         context = contexts.get(key)
@@ -902,37 +904,54 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} exploited context conflicts with exploit day ordering"
             )
-        releases_available = releases[:release_count]
-        changes_available = changes[:change_count]
-        changes_by_dep: dict[str, list[dict]] = {}
-        for change in changes_available:
-            changes_by_dep.setdefault(change["deployment_id"], []).append(change)
-        deployment_values: dict[str, tuple[int, list[int]]] = {}
-        for deployment_id, deployment in deployments.items():
-            first_change = first_change_by_dep.get(deployment_id)
-            if first_change is not None:
-                criticality = first_change["previous_criticality"]
-                windows = list(first_change["previous_windows"])
-            else:
-                criticality = deployment["criticality"]
-                windows = list(deployment["windows"])
-            for change in changes_by_dep.get(deployment_id, []):
-                if change["day"] <= day:
-                    criticality = change["criticality"]
-                    windows = list(change["windows"])
-            deployment_values[deployment_id] = (criticality, windows)
-        exposures_at_plan = _simulate_open_exposures(
-            deployments, advisories, scans, max_event_seq=event_seq
-        )
-        expected = compute_plan_upgrades(
-            day,
-            plan["slots"],
-            list(exposures_at_plan.values()),
-            deployment_values,
-            advisories,
-            releases_available,
-            exploited_set,
-        )
+        if plan["slots"] == 0:
+            if plan["upgrades"] != []:
+                raise validation_error(
+                    f"plan {key} upgrades do not match deterministic policy and rule 4"
+                )
+            continue
+        cache_key = (event_seq, release_count, change_count, exploited_context)
+        index = candidate_index_cache.get(cache_key)
+        if index is None:
+            exposures_at_plan = exposure_sim_cache.get(event_seq)
+            if exposures_at_plan is None:
+                exposures_at_plan = _simulate_open_exposures(
+                    deployments, advisories, scans, max_event_seq=event_seq
+                )
+                exposure_sim_cache[event_seq] = exposures_at_plan
+            releases_available = releases[:release_count]
+            changes_available = changes[:change_count]
+            changes_by_dep: dict[str, list[dict]] = {}
+            for change in changes_available:
+                changes_by_dep.setdefault(change["deployment_id"], []).append(change)
+            deployment_values: dict[str, tuple[int, list[int]]] = {}
+            for deployment_id, deployment in deployments.items():
+                first_change = first_change_by_dep.get(deployment_id)
+                if first_change is not None:
+                    criticality = first_change["previous_criticality"]
+                    windows = list(first_change["previous_windows"])
+                else:
+                    criticality = deployment["criticality"]
+                    windows = list(deployment["windows"])
+                for change in changes_by_dep.get(deployment_id, []):
+                    if change["day"] <= day:
+                        criticality = change["criticality"]
+                        windows = list(change["windows"])
+                deployment_values[deployment_id] = (criticality, windows)
+            ordered_exposures = sorted(
+                exposures_at_plan.values(),
+                key=lambda item: (item["deployment_id"], item["advisory_id"]),
+            )
+            candidates = build_candidate_index(
+                ordered_exposures,
+                deployment_values,
+                advisories,
+                releases_available,
+                exploited_set,
+            )
+            index = PlanCandidateIndex(candidates)
+            candidate_index_cache[cache_key] = index
+        expected = index.select(day, plan["slots"])
         if plan["upgrades"] != expected:
             raise validation_error(
                 f"plan {key} upgrades do not match deterministic policy and rule 4"
