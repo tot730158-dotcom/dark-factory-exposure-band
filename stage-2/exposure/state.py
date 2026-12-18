@@ -2842,6 +2842,7 @@ def _validate_idempotency(
     yank_day_cache: dict[int, tuple[int, int]] = {}
     freeze_day_cache: dict[int, tuple[int, int]] = {}
     legacy_success_day_counts: dict[int, int] = {}
+    success_contexts_by_day: dict[int, list[int]] = {}
     for scope in raw.values():
         if type(scope) is not dict:
             continue
@@ -2903,6 +2904,12 @@ def _validate_idempotency(
             path = record["path"]
             body = record["request_body"]
             status = record["status"]
+            if _record_is_success(path, status) and type(body) is dict:
+                body_day = body.get("day")
+                if is_int(body_day) and body_day >= 0:
+                    success_contexts_by_day.setdefault(body_day, []).append(
+                        record["request_highest_day"]
+                    )
             if path == "/tokens" and status == 200:
                 parsed = validate_token_body(body)
                 if parsed["kind"] == "role":
@@ -2983,6 +2990,22 @@ def _validate_idempotency(
                 parsed = validate_plan_body(body)
                 plan_success_days.append(parsed["day"])
         idempotency[caller_key] = new_scope
+
+    for success_day, highest_values in success_contexts_by_day.items():
+        if success_day == 0:
+            if any(value != 0 for value in highest_values):
+                raise validation_error(
+                    "day 0 success context must have request_highest_day 0"
+                )
+            continue
+        earlier_days = [day for day in success_day_counts if day < success_day]
+        highest_prior_day = max(earlier_days) if earlier_days else 0
+        first_count = sum(1 for value in highest_values if value == highest_prior_day)
+        later_count = sum(1 for value in highest_values if value == success_day)
+        if first_count != 1 or later_count != len(highest_values) - 1:
+            raise validation_error(
+                "success request_highest_day distribution conflicts with accepted history"
+            )
 
     token_success = set(token_success_list)
     if len(token_success) != len(token_success_list):
