@@ -1,0 +1,2325 @@
+"""State model, strict export/import validation, and incremental durable storage."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from typing import Any
+
+from .errors import validation_error
+from .jsonio import StrictJsonError, parse_strict_json
+from .plans import PlanCandidateIndex, build_candidate_index, compute_plan_upgrades
+from .validation import (
+    fix_by_offset,
+    is_int,
+    require_object,
+    validate_advisory_body,
+    validate_change_body,
+    validate_criticality,
+    validate_day,
+    validate_exploited_body,
+    validate_id,
+    validate_int_range,
+    validate_package,
+    validate_plan_body,
+    validate_ranges,
+    validate_release_body,
+    validate_scan_body,
+    validate_token,
+    validate_token_body,
+    validate_windows,
+)
+from .versions import (
+    parse_version,
+    same_version,
+    validate_ecosystem,
+    validate_version,
+    version_in_ranges,
+)
+
+FORMAT = "exposure-stage2-export"
+VERSION = 1
+SCHEMA = "exposure-stage2-state"
+
+STATE_KEYS = (
+    "highest_day",
+    "feed_token",
+    "scanner_token",
+    "ops_token",
+    "teams",
+    "deployments",
+    "used_tokens",
+    "releases",
+    "advisories",
+    "scans",
+    "changes",
+    "token_changes",
+    "exposures",
+    "plans",
+    "idempotency",
+)
+
+_DEPLOYMENT_STATE_KEYS = (
+    "deployment_id",
+    "team_id",
+    "criticality",
+    "windows",
+    "packages",
+    "last_scan_day",
+)
+_ADVISORY_RESPONSE_KEYS = (
+    "advisory_id",
+    "ecosystem",
+    "package",
+    "ranges",
+    "severity",
+    "likelihood",
+    "published_day",
+    "exploited_day",
+)
+_ADVISORY_STATE_KEYS = _ADVISORY_RESPONSE_KEYS + ("event_seq",)
+_SCAN_KEYS = ("deployment_id", "day", "packages", "source", "event_seq")
+_CHANGE_KEYS = (
+    "deployment_id",
+    "day",
+    "criticality",
+    "windows",
+    "previous_criticality",
+    "previous_windows",
+)
+_EXPOSURE_KEYS = (
+    "deployment_id",
+    "advisory_id",
+    "ecosystem",
+    "opened_day",
+    "fix_by",
+    "version",
+)
+_TOKEN_CHANGE_KEYS = ("role", "team_id", "old_token", "new_token", "day")
+_PLAN_KEYS = ("day", "slots", "upgrades")
+_PLAN_UPGRADE_KEYS = ("deployment_id", "ecosystem", "package", "version")
+_IDEMPOTENCY_RECORD_KEYS = (
+    "path",
+    "request_body",
+    "status",
+    "response_body",
+    "request_highest_day",
+    "unreleased_pairs",
+    "plan_event_seq",
+    "plan_release_count",
+    "plan_change_count",
+    "plan_exploited_advisories",
+)
+
+
+def _build_release_catalog(releases: list[dict]) -> dict[tuple[str, str], dict]:
+    catalog: dict[tuple[str, str], dict] = {}
+    for release in releases:
+        ecosystem = release["ecosystem"]
+        parsed = parse_version(ecosystem, release["version"])
+        catalog.setdefault((ecosystem, release["package"]), {})[parsed] = release
+    return catalog
+
+
+def _find_release(catalog: dict, ecosystem: str, package: str, version: str):
+    parsed = parse_version(ecosystem, version)
+    return catalog.get((ecosystem, package), {}).get(parsed)
+
+
+def _check_record_request_day(
+    request_day: int,
+    request_highest_day: int,
+    stale_refusal: bool,
+    field: str,
+) -> None:
+    if stale_refusal:
+        if not (request_day < request_highest_day):
+            raise validation_error(
+                f"{field} stale_time refusal day is not below its request highest day"
+            )
+    else:
+        if not (request_day >= request_highest_day):
+            raise validation_error(
+                f"{field} non-stale record day is below its request highest day"
+            )
+
+_CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_ADVISORY_EXPLOITED_PATH_RE = re.compile(r"/advisories/([^/]+)/exploited")
+_SCAN_PATH_RE = re.compile(r"/deployments/([^/]+)/scans")
+_CHANGE_PATH_RE = re.compile(r"/deployments/([^/]+)/changes")
+
+
+def empty_state() -> dict:
+    return {
+        "highest_day": 0,
+        "feed_token": None,
+        "scanner_token": None,
+        "ops_token": None,
+        "teams": {},
+        "deployments": {},
+        "used_tokens": [],
+        "releases": [],
+        "advisories": {},
+        "scans": [],
+        "changes": [],
+        "token_changes": [],
+        "exposures": {},
+        "plans": {},
+        "idempotency": {},
+    }
+
+
+def canonical_json(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _checksum_for(format_value: str, version_value: int, schema_value: str, state: Any) -> str:
+    payload = {
+        "format": format_value,
+        "version": version_value,
+        "schema": schema_value,
+        "state": state,
+    }
+    digest = hashlib.sha256(canonical_json(payload)).hexdigest()
+    return f"sha256:{digest}"
+
+
+def make_export_document(state: dict) -> dict:
+    checksum = _checksum_for(FORMAT, VERSION, SCHEMA, state)
+    return {
+        "format": FORMAT,
+        "version": VERSION,
+        "schema": SCHEMA,
+        "checksum": checksum,
+        "state": state,
+    }
+
+
+def validate_reset_body(body: Any) -> dict:
+    require_object(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+
+    feed_token = validate_token(body["feed_token"], "feed_token")
+    scanner_token = validate_token(body["scanner_token"], "scanner_token")
+    ops_token = validate_token(body["ops_token"], "ops_token")
+
+    all_tokens = {feed_token, scanner_token, ops_token}
+    seen_tokens = [feed_token, scanner_token, ops_token]
+    if len(all_tokens) != 3:
+        raise validation_error("tokens must be unique across all token fields and team tokens")
+
+    raw_teams = body["teams"]
+    if type(raw_teams) is not list:
+        raise validation_error("teams must be a list")
+    teams: dict[str, dict] = {}
+    for index, item in enumerate(raw_teams):
+        field = f"teams[{index}]"
+        require_object(item, ("team_id", "token"), field=field)
+        team_id = validate_id(item["team_id"], f"{field}.team_id")
+        token = validate_token(item["token"], f"{field}.token")
+        if team_id in teams:
+            raise validation_error(f"duplicate team_id: {team_id}")
+        if token in all_tokens:
+            raise validation_error("tokens must be unique across all token fields and team tokens")
+        all_tokens.add(token)
+        seen_tokens.append(token)
+        teams[team_id] = {"team_id": team_id, "token": token}
+
+    raw_deployments = body["deployments"]
+    if type(raw_deployments) is not list:
+        raise validation_error("deployments must be a list")
+    deployments: dict[str, dict] = {}
+    for index, item in enumerate(raw_deployments):
+        field = f"deployments[{index}]"
+        require_object(item, ("deployment_id", "team_id", "criticality", "windows"), field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        team_id = validate_id(item["team_id"], f"{field}.team_id")
+        criticality = validate_criticality(item["criticality"], f"{field}.criticality")
+        windows = validate_windows(item["windows"], f"{field}.windows")
+        if deployment_id in deployments:
+            raise validation_error(f"duplicate deployment_id: {deployment_id}")
+        if team_id not in teams:
+            raise validation_error(f"{field}.team_id references unknown team: {team_id}")
+        deployments[deployment_id] = {
+            "deployment_id": deployment_id,
+            "team_id": team_id,
+            "criticality": criticality,
+            "windows": windows,
+            "packages": [],
+            "last_scan_day": None,
+        }
+
+    return {
+        "highest_day": 0,
+        "feed_token": feed_token,
+        "scanner_token": scanner_token,
+        "ops_token": ops_token,
+        "teams": teams,
+        "deployments": deployments,
+        "used_tokens": sorted(seen_tokens),
+        "releases": [],
+        "advisories": {},
+        "scans": [],
+        "changes": [],
+        "token_changes": [],
+        "exposures": {},
+        "plans": {},
+        "idempotency": {},
+    }
+
+
+def _validate_releases(raw: Any, highest_day: int) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.releases must be a list")
+    releases = []
+    seen: dict[tuple[str, str], set] = {}
+    last_day = -1
+    for index, item in enumerate(raw):
+        field = f"state.releases[{index}]"
+        require_object(item, ("ecosystem", "package", "version", "day"), field=field)
+        ecosystem = validate_ecosystem(item["ecosystem"], f"{field}.ecosystem")
+        package = validate_package(item["package"], f"{field}.package")
+        version = validate_version(item["version"], ecosystem, f"{field}.version")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.releases days must be nondecreasing")
+        last_day = day
+        parsed_versions = seen.setdefault((ecosystem, package), set())
+        parsed = parse_version(ecosystem, version)
+        if parsed in parsed_versions:
+            raise validation_error(
+                f"duplicate release: {ecosystem} {package} {version}"
+            )
+        parsed_versions.add(parsed)
+        releases.append(
+            {
+                "ecosystem": ecosystem,
+                "package": package,
+                "version": version,
+                "day": day,
+            }
+        )
+    return releases
+
+
+def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
+    if type(raw) is not dict:
+        raise validation_error("state.advisories must be an object")
+    advisories = {}
+    for advisory_id, item in raw.items():
+        validate_id(advisory_id, "state.advisories key")
+        field = f"state.advisories[{advisory_id}]"
+        require_object(item, _ADVISORY_STATE_KEYS, field=field)
+        if validate_id(item["advisory_id"], f"{field}.advisory_id") != advisory_id:
+            raise validation_error(f"{field}.advisory_id must match its map key")
+        ecosystem = validate_ecosystem(item["ecosystem"], f"{field}.ecosystem")
+        package = validate_package(item["package"], f"{field}.package")
+        ranges = validate_ranges(item["ranges"], ecosystem, f"{field}.ranges")
+        severity = validate_int_range(item["severity"], 0, 100, f"{field}.severity")
+        likelihood = validate_int_range(item["likelihood"], 0, 1000, f"{field}.likelihood")
+        published_day = validate_day(item["published_day"], f"{field}.published_day")
+        if published_day > highest_day:
+            raise validation_error(f"{field}.published_day exceeds highest_day")
+        exploited_day = item["exploited_day"]
+        if exploited_day is not None:
+            exploited_day = validate_day(exploited_day, f"{field}.exploited_day")
+            if exploited_day < published_day:
+                raise validation_error(f"{field}.exploited_day precedes published_day")
+            if exploited_day > highest_day:
+                raise validation_error(f"{field}.exploited_day exceeds highest_day")
+        event_seq = item["event_seq"]
+        if not is_int(event_seq) or event_seq < 1:
+            raise validation_error(f"{field}.event_seq must be an integer >= 1")
+        advisories[advisory_id] = {
+            "advisory_id": advisory_id,
+            "ecosystem": ecosystem,
+            "package": package,
+            "ranges": ranges,
+            "severity": severity,
+            "likelihood": likelihood,
+            "published_day": published_day,
+            "exploited_day": exploited_day,
+            "event_seq": event_seq,
+        }
+    return advisories
+
+
+def _advisory_view(advisory: dict) -> dict:
+    return {
+        "advisory_id": advisory["advisory_id"],
+        "ecosystem": advisory["ecosystem"],
+        "package": advisory["package"],
+        "ranges": [dict(rng) for rng in advisory["ranges"]],
+        "severity": advisory["severity"],
+        "likelihood": advisory["likelihood"],
+        "published_day": advisory["published_day"],
+        "exploited_day": advisory["exploited_day"],
+    }
+
+
+def _validate_package_list(
+    raw: Any,
+    field: str,
+    release_catalog: dict,
+    require_sorted: bool = True,
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error(f"{field} must be a list")
+    packages = []
+    seen = set()
+    for index, item in enumerate(raw):
+        sub = f"{field}[{index}]"
+        require_object(item, ("ecosystem", "package", "version"), field=sub)
+        ecosystem = validate_ecosystem(item["ecosystem"], f"{sub}.ecosystem")
+        package = validate_package(item["package"], f"{sub}.package")
+        version = validate_version(item["version"], ecosystem, f"{sub}.version")
+        if (ecosystem, package) in seen:
+            raise validation_error(
+                f"{field} has duplicate package {ecosystem} {package}"
+            )
+        seen.add((ecosystem, package))
+        if _find_release(release_catalog, ecosystem, package, version) is None:
+            raise validation_error(f"{sub} references an unreleased package version")
+        packages.append(
+            {"ecosystem": ecosystem, "package": package, "version": version}
+        )
+    if require_sorted:
+        ordering = [(item["ecosystem"], item["package"]) for item in packages]
+        if ordering != sorted(ordering):
+            raise validation_error(f"{field} must be sorted by ecosystem and package")
+    return packages
+
+
+def _validate_deployments(
+    raw: Any,
+    teams: dict[str, dict],
+    release_catalog: dict,
+    highest_day: int,
+) -> dict[str, dict]:
+    if type(raw) is not dict:
+        raise validation_error("state.deployments must be an object")
+    deployments = {}
+    for deployment_id, item in raw.items():
+        validate_id(deployment_id, "state.deployments key")
+        field = f"state.deployments[{deployment_id}]"
+        require_object(item, _DEPLOYMENT_STATE_KEYS, field=field)
+        if validate_id(item["deployment_id"], f"{field}.deployment_id") != deployment_id:
+            raise validation_error(f"{field}.deployment_id must match its map key")
+        team_id = validate_id(item["team_id"], f"{field}.team_id")
+        if team_id not in teams:
+            raise validation_error(f"{field}.team_id references unknown team")
+        criticality = validate_criticality(item["criticality"], f"{field}.criticality")
+        windows = validate_windows(item["windows"], f"{field}.windows")
+        packages = _validate_package_list(
+            item["packages"], f"{field}.packages", release_catalog, require_sorted=True
+        )
+        last_scan_day = item["last_scan_day"]
+        if last_scan_day is not None:
+            last_scan_day = validate_day(last_scan_day, f"{field}.last_scan_day")
+            if last_scan_day > highest_day:
+                raise validation_error(f"{field}.last_scan_day exceeds highest_day")
+        if last_scan_day is None and packages:
+            raise validation_error(f"{field} has packages but null last_scan_day")
+        deployments[deployment_id] = {
+            "deployment_id": deployment_id,
+            "team_id": team_id,
+            "criticality": criticality,
+            "windows": windows,
+            "packages": packages,
+            "last_scan_day": last_scan_day,
+        }
+    return deployments
+
+
+def _validate_scans(
+    raw: Any,
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    highest_day: int,
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.scans must be a list")
+    scans = []
+    latest: dict[str, dict] = {}
+    last_day = -1
+    last_event_seq = 0
+    for index, item in enumerate(raw):
+        field = f"state.scans[{index}]"
+        require_object(item, _SCAN_KEYS, field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.deployment_id references unknown deployment")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.scans days must be nondecreasing")
+        last_day = day
+        event_seq = item["event_seq"]
+        if not is_int(event_seq) or event_seq < 1:
+            raise validation_error(f"{field}.event_seq must be an integer >= 1")
+        if event_seq <= last_event_seq:
+            raise validation_error("state.scans event_seq must be strictly increasing")
+        last_event_seq = event_seq
+        packages = _validate_package_list(
+            item["packages"], f"{field}.packages", release_catalog, require_sorted=True
+        )
+        source = item["source"]
+        if type(source) is not str or source != "direct":
+            raise validation_error(f"{field}.source must be 'direct' in this format")
+        record = {
+            "deployment_id": deployment_id,
+            "day": day,
+            "packages": packages,
+            "source": source,
+            "event_seq": event_seq,
+        }
+        scans.append(record)
+        latest[deployment_id] = record
+
+    for deployment_id, deployment in deployments.items():
+        latest_scan = latest.get(deployment_id)
+        if latest_scan is None:
+            if deployment["last_scan_day"] is not None:
+                raise validation_error(
+                    f"deployment {deployment_id} has last_scan_day without a scan record"
+                )
+            if deployment["packages"]:
+                raise validation_error(
+                    f"deployment {deployment_id} has packages without a scan record"
+                )
+        else:
+            if deployment["last_scan_day"] != latest_scan["day"]:
+                raise validation_error(
+                    f"deployment {deployment_id} last_scan_day does not match its latest scan"
+                )
+            if deployment["packages"] != latest_scan["packages"]:
+                raise validation_error(
+                    f"deployment {deployment_id} packages do not match its latest scan"
+                )
+    return scans
+
+
+def _validate_changes(
+    raw: Any,
+    deployments: dict[str, dict],
+    highest_day: int,
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.changes must be a list")
+    changes = []
+    latest: dict[str, dict] = {}
+    previous_by_deployment: dict[str, tuple[int, list[int]]] = {}
+    last_day = -1
+    for index, item in enumerate(raw):
+        field = f"state.changes[{index}]"
+        require_object(item, _CHANGE_KEYS, field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.deployment_id references unknown deployment")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.changes days must be nondecreasing")
+        last_day = day
+        criticality = validate_criticality(item["criticality"], f"{field}.criticality")
+        windows = validate_windows(item["windows"], f"{field}.windows")
+        previous_criticality = validate_criticality(
+            item["previous_criticality"], f"{field}.previous_criticality"
+        )
+        previous_windows = validate_windows(
+            item["previous_windows"], f"{field}.previous_windows"
+        )
+        record = {
+            "deployment_id": deployment_id,
+            "day": day,
+            "criticality": criticality,
+            "windows": windows,
+            "previous_criticality": previous_criticality,
+            "previous_windows": previous_windows,
+        }
+        previous = previous_by_deployment.get(deployment_id)
+        if previous is not None and previous != (previous_criticality, previous_windows):
+            raise validation_error(
+                f"{field} previous values do not match the deployment's previous change"
+            )
+        previous_by_deployment[deployment_id] = (criticality, windows)
+        changes.append(record)
+        latest[deployment_id] = record
+
+    for deployment_id, deployment in deployments.items():
+        latest_change = latest.get(deployment_id)
+        if latest_change is not None:
+            if (
+                deployment["criticality"] != latest_change["criticality"]
+                or deployment["windows"] != latest_change["windows"]
+            ):
+                raise validation_error(
+                    f"deployment {deployment_id} values do not match its latest change record"
+                )
+    return changes
+
+
+def _simulate_open_exposures(
+    deployments: dict[str, dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    max_event_seq: int | None = None,
+) -> dict[str, dict]:
+    advisory_meta: dict[str, dict] = {}
+    for advisory_id, advisory in advisories.items():
+        ecosystem = advisory["ecosystem"]
+        parsed_ranges = []
+        for rng in advisory["ranges"]:
+            intro = (
+                None
+                if rng["introduced"] is None
+                else parse_version(ecosystem, rng["introduced"])
+            )
+            fixed = (
+                None
+                if rng["fixed"] is None
+                else parse_version(ecosystem, rng["fixed"])
+            )
+            parsed_ranges.append((intro, fixed))
+        advisory_meta[advisory_id] = {
+            "ecosystem": ecosystem,
+            "package": advisory["package"],
+            "ranges": parsed_ranges,
+            "offset": fix_by_offset(advisory["severity"]),
+            "published_day": advisory["published_day"],
+        }
+
+    events = []
+    for scan in scans:
+        if max_event_seq is not None and scan["event_seq"] > max_event_seq:
+            continue
+        events.append((scan["event_seq"], 0, "scan", scan))
+    for advisory_id, advisory in advisories.items():
+        if max_event_seq is not None and advisory["event_seq"] > max_event_seq:
+            continue
+        events.append((advisory["event_seq"], 1, "advisory", advisory_id))
+    events.sort(key=lambda item: item[0])
+
+    active_ids_by_package: dict[tuple[str, str], list[str]] = {}
+    current_packages: dict[str, dict[tuple[str, str], str]] = {
+        deployment_id: {} for deployment_id in deployments
+    }
+    open_by_key: dict[str, dict] = {}
+    open_by_dep: dict[str, dict[str, dict]] = {
+        deployment_id: {} for deployment_id in deployments
+    }
+
+    def holds(version_text: str, advisory_id: str) -> bool:
+        ecosystem = advisory_meta[advisory_id]["ecosystem"]
+        v = parse_version(ecosystem, version_text)
+        for intro, fixed in advisory_meta[advisory_id]["ranges"]:
+            if (intro is None or v >= intro) and (fixed is None or v < fixed):
+                return True
+        return False
+
+    for _, _, kind, payload in events:
+        if kind == "advisory":
+            advisory_id = payload
+            meta = advisory_meta[advisory_id]
+            package_key = (meta["ecosystem"], meta["package"])
+            offset = meta["offset"]
+            published_day = meta["published_day"]
+            active_ids_by_package.setdefault(package_key, []).append(advisory_id)
+            for deployment_id, running in current_packages.items():
+                version = running.get(package_key)
+                if version is None:
+                    continue
+                if holds(version, advisory_id):
+                    record = {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "ecosystem": meta["ecosystem"],
+                        "opened_day": published_day,
+                        "fix_by": published_day + offset,
+                        "version": version,
+                    }
+                    key = f"{deployment_id}/{advisory_id}"
+                    open_by_key[key] = record
+                    open_by_dep[deployment_id][advisory_id] = record
+            continue
+
+        scan = payload
+        deployment_id = scan["deployment_id"]
+        day = scan["day"]
+        new_packages = {
+            (item["ecosystem"], item["package"]): item["version"]
+            for item in scan["packages"]
+        }
+        new_hold: dict[str, str] = {}
+        for package_key, version in new_packages.items():
+            advisory_ids = active_ids_by_package.get(package_key)
+            if not advisory_ids:
+                continue
+            for advisory_id in advisory_ids:
+                if holds(version, advisory_id):
+                    new_hold[advisory_id] = version
+        dep_open = open_by_dep[deployment_id]
+        for advisory_id in list(dep_open.keys()):
+            if advisory_id not in new_hold:
+                dep_open.pop(advisory_id)
+                open_by_key.pop(f"{deployment_id}/{advisory_id}", None)
+        for advisory_id, version in new_hold.items():
+            old = dep_open.get(advisory_id)
+            if old is not None:
+                if old["version"] != version:
+                    record = dict(old)
+                    record["version"] = version
+                    dep_open[advisory_id] = record
+                    open_by_key[f"{deployment_id}/{advisory_id}"] = record
+            else:
+                meta = advisory_meta[advisory_id]
+                offset = meta["offset"]
+                record = {
+                    "deployment_id": deployment_id,
+                    "advisory_id": advisory_id,
+                    "ecosystem": meta["ecosystem"],
+                    "opened_day": day,
+                    "fix_by": day + offset,
+                    "version": version,
+                }
+                dep_open[advisory_id] = record
+                open_by_key[f"{deployment_id}/{advisory_id}"] = record
+        current_packages[deployment_id] = new_packages
+    return open_by_key
+
+
+def _validate_event_timeline(
+    advisories: dict[str, dict], scans: list[dict]
+) -> None:
+    events = []
+    for advisory in advisories.values():
+        events.append((advisory["event_seq"], advisory["published_day"], "advisory"))
+    for scan in scans:
+        events.append((scan["event_seq"], scan["day"], "scan"))
+    events.sort(key=lambda item: item[0])
+    expected_seq = 1
+    last_day = -1
+    for event_seq, day, kind in events:
+        if event_seq != expected_seq:
+            if event_seq < expected_seq:
+                raise validation_error("scan/advisory event_seq values must be unique")
+            raise validation_error("scan/advisory event_seq values must be contiguous from 1")
+        expected_seq += 1
+        if day < last_day:
+            raise validation_error("scan/advisory event days must be nondecreasing by event_seq")
+        last_day = day
+
+
+def _validate_exposures(
+    raw: Any,
+    deployments: dict[str, dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    highest_day: int,
+) -> dict[str, dict]:
+    if type(raw) is list:
+        if raw == []:
+            raw = {}
+        else:
+            raise validation_error("state.exposures must be an object")
+    if type(raw) is not dict:
+        raise validation_error("state.exposures must be an object")
+    expected = _simulate_open_exposures(deployments, advisories, scans)
+    if set(raw.keys()) != set(expected.keys()):
+        raise validation_error("state.exposures does not match open exposure history")
+    exposures: dict[str, dict] = {}
+    for key, item in raw.items():
+        field = f"state.exposures[{key}]"
+        require_object(item, _EXPOSURE_KEYS, field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        advisory_id = validate_id(item["advisory_id"], f"{field}.advisory_id")
+        ecosystem = validate_ecosystem(item["ecosystem"], f"{field}.ecosystem")
+        version = validate_version(item["version"], ecosystem, f"{field}.version")
+        opened_day = validate_day(item["opened_day"], f"{field}.opened_day")
+        fix_by = validate_day(item["fix_by"], f"{field}.fix_by")
+        if opened_day > highest_day:
+            raise validation_error(f"{field}.opened_day exceeds highest_day")
+        exp = expected[key]
+        if key != f"{deployment_id}/{advisory_id}":
+            raise validation_error(f"{field} key does not match deployment_id/advisory_id")
+        if (
+            deployment_id != exp["deployment_id"]
+            or advisory_id != exp["advisory_id"]
+            or ecosystem != exp["ecosystem"]
+            or version != exp["version"]
+            or opened_day != exp["opened_day"]
+            or fix_by != exp["fix_by"]
+        ):
+            raise validation_error(f"{field} does not match exposure history")
+        exposures[key] = {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "ecosystem": ecosystem,
+            "opened_day": opened_day,
+            "fix_by": fix_by,
+            "version": version,
+        }
+    return exposures
+
+
+def _validate_plans(
+    raw: Any,
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    scans: list[dict],
+    changes: list[dict],
+    highest_day: int,
+) -> dict[str, dict]:
+    if type(raw) is not dict:
+        raise validation_error("state.plans must be an object")
+    plans: dict[str, dict] = {}
+    state_cache: dict[str, tuple[list[list[int]], list[dict]]] = {}
+
+    def deployment_states_at(deployment_id: str, day: int):
+        cache_key = f"{deployment_id}/{day}"
+        cached = state_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        dep_changes = [c for c in changes if c["deployment_id"] == deployment_id]
+        if dep_changes:
+            windows = list(dep_changes[0]["previous_windows"])
+        else:
+            windows = list(deployments[deployment_id]["windows"])
+        for change in dep_changes:
+            if change["day"] < day:
+                windows = list(change["windows"])
+        possible_windows = [windows]
+        for change in dep_changes:
+            if change["day"] == day:
+                possible_windows.append(list(change["windows"]))
+
+        dep_scans = [s for s in scans if s["deployment_id"] == deployment_id]
+        baseline: dict[tuple[str, str], str] = {}
+        for scan in dep_scans:
+            if scan["day"] < day:
+                baseline = {
+                    (item["ecosystem"], item["package"]): item["version"]
+                    for item in scan["packages"]
+                }
+        possible_packages = [baseline]
+        for scan in dep_scans:
+            if scan["day"] == day:
+                possible_packages.append(
+                    {
+                        (item["ecosystem"], item["package"]): item["version"]
+                        for item in scan["packages"]
+                    }
+                )
+        result = (possible_windows, possible_packages)
+        state_cache[cache_key] = result
+        return result
+
+    for key, item in raw.items():
+        if type(key) is not str or re.fullmatch(r"0|[1-9][0-9]*", key) is None:
+            raise validation_error("state.plans keys must be canonical non-negative day strings")
+        try:
+            key_day = int(key)
+        except ValueError as exc:
+            raise validation_error("state.plans key is out of range") from exc
+        field = f"state.plans[{key}]"
+        require_object(item, _PLAN_KEYS, field=field)
+        day = validate_day(item["day"], f"{field}.day")
+        if day != key_day:
+            raise validation_error(f"{field}.day must match its map key")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        slots = validate_int_range(item["slots"], 0, 1000, f"{field}.slots")
+        raw_upgrades = item["upgrades"]
+        if type(raw_upgrades) is not list:
+            raise validation_error(f"{field}.upgrades must be a list")
+        if len(raw_upgrades) > slots:
+            raise validation_error(f"{field}.upgrades has more entries than slots")
+        upgrades = []
+        seen_pairs = set()
+        for index, upgrade in enumerate(raw_upgrades):
+            sub = f"{field}.upgrades[{index}]"
+            require_object(upgrade, _PLAN_UPGRADE_KEYS, field=sub)
+            deployment_id = validate_id(upgrade["deployment_id"], f"{sub}.deployment_id")
+            if deployment_id not in deployments:
+                raise validation_error(f"{sub}.deployment_id references unknown deployment")
+            ecosystem = validate_ecosystem(upgrade["ecosystem"], f"{sub}.ecosystem")
+            package = validate_package(upgrade["package"], f"{sub}.package")
+            version = validate_version(upgrade["version"], ecosystem, f"{sub}.version")
+            release = _find_release(release_catalog, ecosystem, package, version)
+            if release is None:
+                raise validation_error(f"{sub} references an unreleased package version")
+            if release["day"] > day:
+                raise validation_error(f"{sub} uses a version released after the plan day")
+            pair = (deployment_id, ecosystem, package)
+            if pair in seen_pairs:
+                raise validation_error(f"{sub} duplicates a deployment/package upgrade")
+            seen_pairs.add(pair)
+            possible_windows, possible_packages = deployment_states_at(deployment_id, day)
+            if not any((day % 7) in windows for windows in possible_windows):
+                raise validation_error(f"{sub} deployment windows do not include plan day")
+            target = parse_version(ecosystem, version)
+            eligible = False
+            for packages in possible_packages:
+                running = packages.get((ecosystem, package))
+                if (
+                    running is not None
+                    and parse_version(ecosystem, running) < target
+                ):
+                    eligible = True
+                    break
+            if not eligible:
+                raise validation_error(
+                    f"{sub} is not a newer version of a package the deployment ran on the plan day"
+                )
+            upgrades.append(
+                {
+                    "deployment_id": deployment_id,
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": version,
+                }
+            )
+        plans[key] = {"day": day, "slots": slots, "upgrades": upgrades}
+    return plans
+
+
+def _validate_plan_policies(
+    plans: dict[str, dict],
+    contexts: dict[str, tuple[int, int, int, tuple[str, ...]]],
+    deployments: dict[str, dict],
+    releases: list[dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    changes: list[dict],
+) -> None:
+    max_event_seq = len(scans) + len(advisories)
+    first_change_by_dep: dict[str, dict] = {}
+    for change in changes:
+        first_change_by_dep.setdefault(change["deployment_id"], change)
+    exposure_sim_cache: dict[int, dict] = {}
+    candidate_index_cache: dict[tuple, PlanCandidateIndex] = {}
+
+    for key, plan in plans.items():
+        context = contexts.get(key)
+        if context is None:
+            raise validation_error(f"plan {key} has no success idempotency record")
+        event_seq, release_count, change_count, exploited_context = context
+        if event_seq > max_event_seq:
+            raise validation_error(f"plan {key} event_seq context exceeds event history")
+        if release_count > len(releases):
+            raise validation_error(f"plan {key} release context exceeds release history")
+        if change_count > len(changes):
+            raise validation_error(f"plan {key} change context exceeds change history")
+        day = plan["day"]
+        events_before = sum(
+            1 for scan in scans if scan["day"] < day
+        ) + sum(
+            1 for advisory in advisories.values() if advisory["published_day"] < day
+        )
+        events_through = sum(
+            1 for scan in scans if scan["day"] <= day
+        ) + sum(
+            1 for advisory in advisories.values() if advisory["published_day"] <= day
+        )
+        if not (events_before <= event_seq <= events_through):
+            raise validation_error(
+                f"plan {key} event_seq context conflicts with event day ordering"
+            )
+        releases_before = sum(1 for release in releases if release["day"] < day)
+        releases_through = sum(1 for release in releases if release["day"] <= day)
+        if not (releases_before <= release_count <= releases_through):
+            raise validation_error(
+                f"plan {key} release context conflicts with release day ordering"
+            )
+        changes_before = sum(1 for change in changes if change["day"] < day)
+        changes_through = sum(1 for change in changes if change["day"] <= day)
+        if not (changes_before <= change_count <= changes_through):
+            raise validation_error(
+                f"plan {key} change context conflicts with change day ordering"
+            )
+        required_exploited = {
+            advisory_id
+            for advisory_id, advisory in advisories.items()
+            if advisory["exploited_day"] is not None
+            and advisory["exploited_day"] < day
+        }
+        allowed_exploited = {
+            advisory_id
+            for advisory_id, advisory in advisories.items()
+            if advisory["exploited_day"] is not None
+            and advisory["exploited_day"] <= day
+        }
+        exploited_set = set(exploited_context)
+        if not (required_exploited <= exploited_set <= allowed_exploited):
+            raise validation_error(
+                f"plan {key} exploited context conflicts with exploit day ordering"
+            )
+        if plan["slots"] == 0:
+            if plan["upgrades"] != []:
+                raise validation_error(
+                    f"plan {key} upgrades do not match deterministic policy and rule 4"
+                )
+            continue
+        cache_key = (event_seq, release_count, change_count, exploited_context)
+        index = candidate_index_cache.get(cache_key)
+        if index is None:
+            exposures_at_plan = exposure_sim_cache.get(event_seq)
+            if exposures_at_plan is None:
+                exposures_at_plan = _simulate_open_exposures(
+                    deployments, advisories, scans, max_event_seq=event_seq
+                )
+                exposure_sim_cache[event_seq] = exposures_at_plan
+            releases_available = releases[:release_count]
+            changes_available = changes[:change_count]
+            changes_by_dep: dict[str, list[dict]] = {}
+            for change in changes_available:
+                changes_by_dep.setdefault(change["deployment_id"], []).append(change)
+            deployment_values: dict[str, tuple[int, list[int]]] = {}
+            for deployment_id, deployment in deployments.items():
+                first_change = first_change_by_dep.get(deployment_id)
+                if first_change is not None:
+                    criticality = first_change["previous_criticality"]
+                    windows = list(first_change["previous_windows"])
+                else:
+                    criticality = deployment["criticality"]
+                    windows = list(deployment["windows"])
+                for change in changes_by_dep.get(deployment_id, []):
+                    if change["day"] <= day:
+                        criticality = change["criticality"]
+                        windows = list(change["windows"])
+                deployment_values[deployment_id] = (criticality, windows)
+            ordered_exposures = sorted(
+                exposures_at_plan.values(),
+                key=lambda item: (item["deployment_id"], item["advisory_id"]),
+            )
+            candidates = build_candidate_index(
+                ordered_exposures,
+                deployment_values,
+                advisories,
+                releases_available,
+                exploited_set,
+            )
+            index = PlanCandidateIndex(candidates)
+            candidate_index_cache[cache_key] = index
+        expected = index.select(day, plan["slots"])
+        if plan["upgrades"] != expected:
+            raise validation_error(
+                f"plan {key} upgrades do not match deterministic policy and rule 4"
+            )
+
+
+def _validate_token_changes(
+    raw: Any,
+    teams: dict[str, dict],
+    current_roles: dict[str, str],
+    highest_day: int,
+    used_tokens_raw: Any,
+) -> tuple[list[dict], list[str], set[str]]:
+    if type(raw) is not list:
+        raise validation_error("state.token_changes must be a list")
+    changes = []
+    last_day = -1
+    for index, item in enumerate(raw):
+        field = f"state.token_changes[{index}]"
+        require_object(item, _TOKEN_CHANGE_KEYS, field=field)
+        role = item["role"]
+        if type(role) is not str or role not in ("feed", "scanner", "team"):
+            raise validation_error(f"{field}.role must be feed, scanner or team")
+        team_id = item["team_id"]
+        if role == "team":
+            team_id = validate_id(team_id, f"{field}.team_id")
+            if team_id not in teams:
+                raise validation_error(f"{field}.team_id references unknown team")
+        else:
+            if team_id is not None:
+                raise validation_error(f"{field}.team_id must be null for role {role}")
+        old_token = validate_token(item["old_token"], f"{field}.old_token")
+        new_token = validate_token(item["new_token"], f"{field}.new_token")
+        if old_token == new_token:
+            raise validation_error(f"{field} old and new token must differ")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.token_changes days must be nondecreasing")
+        last_day = day
+        changes.append(
+            {
+                "role": role,
+                "team_id": team_id,
+                "old_token": old_token,
+                "new_token": new_token,
+                "day": day,
+            }
+        )
+
+    current_targets = {
+        "feed": current_roles["feed_token"],
+        "scanner": current_roles["scanner_token"],
+    }
+    for team_id, team in teams.items():
+        current_targets[f"team:{team_id}"] = team["token"]
+
+    grouped: dict[str, list[dict]] = {}
+    for change in changes:
+        target = f"team:{change['team_id']}" if change["role"] == "team" else change["role"]
+        grouped.setdefault(target, []).append(change)
+
+    sim: dict[str, str] = {}
+    for target, current in current_targets.items():
+        seq = grouped.get(target)
+        if seq:
+            if seq[-1]["new_token"] != current:
+                raise validation_error(f"token history for {target} does not match current token")
+            sim[target] = seq[0]["old_token"]
+        else:
+            sim[target] = current
+
+    used_sim: set[str] = set()
+    for target, token in sim.items():
+        if token in used_sim:
+            raise validation_error("token history initial tokens must be unique")
+        used_sim.add(token)
+    ops_token = current_roles["ops_token"]
+    if ops_token in used_sim:
+        raise validation_error("token history reuses the ops token")
+    used_sim.add(ops_token)
+
+    for change in changes:
+        target = f"team:{change['team_id']}" if change["role"] == "team" else change["role"]
+        if change["old_token"] != sim[target]:
+            raise validation_error(f"token history chain is inconsistent for {target}")
+        if change["new_token"] in used_sim:
+            raise validation_error("token history reuses a token that was already held")
+        sim[target] = change["new_token"]
+        used_sim.add(change["new_token"])
+
+    for target, current in current_targets.items():
+        if sim[target] != current:
+            raise validation_error(f"token history does not end at the current token for {target}")
+
+    if type(used_tokens_raw) is not list:
+        raise validation_error("state.used_tokens must be a list")
+    used_list = []
+    seen_used = set()
+    for index, token in enumerate(used_tokens_raw):
+        token = validate_token(token, f"state.used_tokens[{index}]")
+        if token in seen_used:
+            raise validation_error("state.used_tokens must not contain duplicates")
+        seen_used.add(token)
+        used_list.append(token)
+    if used_list != sorted(used_list):
+        raise validation_error("state.used_tokens must be sorted")
+    if seen_used != used_sim:
+        raise validation_error("state.used_tokens does not match the token history")
+    return changes, used_list, used_sim
+
+
+def _validate_error_response(response_body: Any, field: str) -> str:
+    require_object(response_body, ("error",), field=field)
+    err = response_body["error"]
+    require_object(err, ("code", "message"), field=f"{field}.error")
+    code = err["code"]
+    message = err["message"]
+    if type(code) is not str or code == "":
+        raise validation_error(f"{field}.error.code must be a non-empty string")
+    if type(message) is not str:
+        raise validation_error(f"{field}.error.message must be a string")
+    return code
+
+
+def _validate_advisory_response(response_body: Any, field: str) -> dict:
+    require_object(response_body, ("advisory",), field=field)
+    advisory = response_body["advisory"]
+    require_object(advisory, _ADVISORY_RESPONSE_KEYS, field=f"{field}.advisory")
+    return advisory
+
+
+def _validate_deployment_response(
+    response_body: Any,
+    field: str,
+    deployment_id: str,
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    highest_day: int,
+) -> tuple[dict, list[dict], int | None]:
+    require_object(response_body, ("deployment",), field=field)
+    view = response_body["deployment"]
+    require_object(
+        view,
+        ("deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day"),
+        field=f"{field}.deployment",
+    )
+    if validate_id(view["deployment_id"], f"{field}.deployment.deployment_id") != deployment_id:
+        raise validation_error(f"{field} deployment_id does not match path")
+    team_id = validate_id(view["team_id"], f"{field}.deployment.team_id")
+    if team_id != deployments[deployment_id]["team_id"]:
+        raise validation_error(f"{field} team_id does not match deployment")
+    validate_criticality(view["criticality"], f"{field}.deployment.criticality")
+    validate_windows(view["windows"], f"{field}.deployment.windows")
+    packages = _validate_package_list(
+        view["packages"], f"{field}.deployment.packages", release_catalog, require_sorted=True
+    )
+    last_scan_day = view["last_scan_day"]
+    if last_scan_day is not None:
+        last_scan_day = validate_day(last_scan_day, f"{field}.deployment.last_scan_day")
+        if last_scan_day > highest_day:
+            raise validation_error(f"{field}.deployment.last_scan_day exceeds highest_day")
+    if last_scan_day is None and packages:
+        raise validation_error(f"{field}.deployment has packages with null last_scan_day")
+    return view, packages, last_scan_day
+
+
+def _validate_scan_response_history(
+    view: dict,
+    packages: list[dict],
+    last_scan_day: int | None,
+    day: int,
+    deployment_id: str,
+    deployments: dict[str, dict],
+    changes: list[dict],
+) -> None:
+    dep_changes = [c for c in changes if c["deployment_id"] == deployment_id]
+    response_values = (view["criticality"], tuple(view["windows"]))
+    if dep_changes:
+        initial = (
+            dep_changes[0]["previous_criticality"],
+            tuple(dep_changes[0]["previous_windows"]),
+        )
+    else:
+        current = deployments[deployment_id]
+        initial = (current["criticality"], tuple(current["windows"]))
+    earlier = [c for c in dep_changes if c["day"] < day]
+    same_day = [c for c in dep_changes if c["day"] == day]
+    if earlier:
+        baseline = (earlier[-1]["criticality"], tuple(earlier[-1]["windows"]))
+    else:
+        baseline = initial
+    allowed = {baseline}
+    for change in same_day:
+        allowed.add((change["criticality"], tuple(change["windows"])))
+    if response_values not in allowed:
+        raise validation_error("scan response deployment values do not match change history")
+
+
+def _validate_change_response_history(
+    packages: list[dict],
+    last_scan_day: int | None,
+    day: int,
+    deployment_id: str,
+    scans: list[dict],
+) -> None:
+    dep_scans = [scan for scan in scans if scan["deployment_id"] == deployment_id]
+    if last_scan_day is None:
+        if packages:
+            raise validation_error("change response has packages with null last_scan_day")
+        if any(scan["day"] < day for scan in dep_scans):
+            raise validation_error("change response last_scan_day is inconsistent with scan history")
+        return
+    if last_scan_day > day:
+        raise validation_error("change response last_scan_day exceeds change day")
+    between = [
+        scan for scan in dep_scans if last_scan_day < scan["day"] < day
+    ]
+    if between:
+        raise validation_error("change response last_scan_day skips an intervening scan")
+    same_day_scans = [scan for scan in dep_scans if scan["day"] == last_scan_day]
+    if not same_day_scans:
+        raise validation_error("change response last_scan_day has no matching scan")
+    if last_scan_day < day:
+        if same_day_scans[-1]["packages"] != packages:
+            raise validation_error("change response packages do not match its latest scan")
+    else:
+        if not any(scan["packages"] == packages for scan in same_day_scans):
+            raise validation_error("change response packages do not match any scan that day")
+
+
+def _validate_idempotency_record(
+    caller_key: str,
+    scope_key: str,
+    record: Any,
+    teams: dict[str, dict],
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    releases: list[dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    changes: list[dict],
+    plans: dict[str, dict],
+    used_tokens: set[str],
+    highest_day: int,
+) -> None:
+    field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
+    require_object(record, _IDEMPOTENCY_RECORD_KEYS, field=field)
+    path = record["path"]
+    if type(path) is not str:
+        raise validation_error(f"{field}.path must be a string")
+    request_body = record["request_body"]
+    status = record["status"]
+    response_body = record["response_body"]
+    if not is_int(status):
+        raise validation_error(f"{field}.status must be an integer")
+    if type(response_body) is not dict:
+        raise validation_error(f"{field}.response_body must be an object")
+    request_highest_day = validate_day(
+        record["request_highest_day"], f"{field}.request_highest_day"
+    )
+    if request_highest_day > highest_day:
+        raise validation_error(f"{field}.request_highest_day exceeds highest_day")
+    unreleased_pairs = record["unreleased_pairs"]
+    if type(unreleased_pairs) is not list:
+        raise validation_error(f"{field}.unreleased_pairs must be a list")
+    plan_event_seq = validate_day(record["plan_event_seq"], f"{field}.plan_event_seq")
+    plan_release_count = validate_day(
+        record["plan_release_count"], f"{field}.plan_release_count"
+    )
+    plan_change_count = validate_day(
+        record["plan_change_count"], f"{field}.plan_change_count"
+    )
+    plan_exploited = record["plan_exploited_advisories"]
+    if type(plan_exploited) is not list:
+        raise validation_error(f"{field}.plan_exploited_advisories must be a list")
+    if path != "/plans" and (
+        plan_event_seq or plan_release_count or plan_change_count or plan_exploited
+    ):
+        raise validation_error(f"{field} plan context fields must be zero for this path")
+
+    exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
+    scan_match = _SCAN_PATH_RE.fullmatch(path)
+    change_match = _CHANGE_PATH_RE.fullmatch(path)
+
+    if path == "/tokens":
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path /tokens is only reachable by ops")
+        parsed = validate_token_body(request_body)
+        if status not in (200, 404, 409):
+            raise validation_error(f"{field}.status is invalid for /tokens")
+        if status == 200:
+            require_object(response_body, ("token",), field=f"{field}.response_body")
+            token_obj = response_body["token"]
+            if parsed["kind"] == "role":
+                require_object(token_obj, ("role", "day"), field=f"{field}.response_body.token")
+                if token_obj["role"] != parsed["role"] or token_obj["day"] != parsed["day"]:
+                    raise validation_error(f"{field} token response does not match request")
+            else:
+                require_object(token_obj, ("team_id", "day"), field=f"{field}.response_body.token")
+                if token_obj["team_id"] != parsed["team_id"] or token_obj["day"] != parsed["day"]:
+                    raise validation_error(f"{field} token response does not match request")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        elif status == 404:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "not_found":
+                raise validation_error(f"{field} 404 response code must be not_found")
+            if parsed["kind"] != "team" or parsed["team_id"] in teams:
+                raise validation_error(f"{field} 404 /tokens record is inconsistent with teams")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "token_taken"):
+                raise validation_error(f"{field} 409 response code is invalid for /tokens")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "token_taken":
+                if parsed["kind"] == "team" and parsed["team_id"] not in teams:
+                    raise validation_error(f"{field} token_taken record has unknown team")
+                if parsed["token"] not in used_tokens:
+                    raise validation_error(f"{field} token_taken record token is not in used_tokens")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /tokens")
+        return
+
+    if path == "/releases":
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path /releases is only reachable by feed")
+        parsed = validate_release_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /releases")
+        if status == 201:
+            require_object(response_body, ("release",), field=f"{field}.response_body")
+            rel = response_body["release"]
+            require_object(
+                rel,
+                ("ecosystem", "package", "version", "day"),
+                field=f"{field}.response_body.release",
+            )
+            if (
+                rel["ecosystem"] != parsed["ecosystem"]
+                or rel["package"] != parsed["package"]
+                or rel["version"] != parsed["version"]
+                or rel["day"] != parsed["day"]
+            ):
+                raise validation_error(f"{field} release response does not match request")
+            if not any(
+                r["ecosystem"] == parsed["ecosystem"]
+                and r["package"] == parsed["package"]
+                and r["version"] == parsed["version"]
+                and r["day"] == parsed["day"]
+                for r in releases
+            ):
+                raise validation_error(f"{field} release success record has no matching release")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_released"):
+                raise validation_error(f"{field} 409 response code is invalid for /releases")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "already_released" and _find_release(
+                release_catalog,
+                parsed["ecosystem"],
+                parsed["package"],
+                parsed["version"],
+            ) is None:
+                raise validation_error(f"{field} already_released record has no matching release")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /releases")
+        return
+
+    if path == "/advisories":
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path /advisories is only reachable by feed")
+        parsed = validate_advisory_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /advisories")
+        if status == 201:
+            advisory = _validate_advisory_response(response_body, f"{field}.response_body")
+            if (
+                advisory["advisory_id"] != parsed["advisory_id"]
+                or advisory["ecosystem"] != parsed["ecosystem"]
+                or advisory["package"] != parsed["package"]
+                or advisory["ranges"] != parsed["ranges"]
+                or advisory["severity"] != parsed["severity"]
+                or advisory["likelihood"] != parsed["likelihood"]
+                or advisory["published_day"] != parsed["day"]
+                or advisory["exploited_day"] is not None
+            ):
+                raise validation_error(f"{field} advisory response does not match request")
+            current = advisories.get(parsed["advisory_id"])
+            if current is None:
+                raise validation_error(f"{field} advisory success record has no advisory")
+            if (
+                current["ecosystem"] != parsed["ecosystem"]
+                or current["package"] != parsed["package"]
+                or current["ranges"] != parsed["ranges"]
+                or current["severity"] != parsed["severity"]
+                or current["likelihood"] != parsed["likelihood"]
+                or current["published_day"] != parsed["day"]
+            ):
+                raise validation_error(f"{field} advisory success record disagrees with advisory state")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_exists"):
+                raise validation_error(f"{field} 409 response code is invalid for /advisories")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "already_exists" and parsed["advisory_id"] not in advisories:
+                raise validation_error(f"{field} already_exists record has no matching advisory")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /advisories")
+        return
+
+    if exploited_match:
+        if caller_key != "feed":
+            raise validation_error(f"{field}.path exploited is only reachable by feed")
+        path_id = validate_id(exploited_match.group(1), f"{field}.path advisory_id")
+        if path_id not in advisories:
+            raise validation_error(f"{field}.path references unknown advisory")
+        parsed = validate_exploited_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for exploited")
+        if status == 200:
+            advisory = _validate_advisory_response(response_body, f"{field}.response_body")
+            current = advisories[path_id]
+            if current["exploited_day"] != parsed["day"]:
+                raise validation_error(f"{field} exploited success record day does not match state")
+            if advisory != _advisory_view(current):
+                raise validation_error(f"{field} exploited response does not match advisory state")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_exploited"):
+                raise validation_error(f"{field} 409 response code is invalid for exploited")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "already_exploited" and advisories[path_id]["exploited_day"] is None:
+                raise validation_error(f"{field} already_exploited record has no exploited advisory")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for exploited")
+        return
+
+    if scan_match:
+        if caller_key != "scanner":
+            raise validation_error(f"{field}.path scans is only reachable by scanner")
+        deployment_id = validate_id(scan_match.group(1), f"{field}.path deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.path references unknown deployment")
+        parsed = validate_scan_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for scans")
+        if status == 200:
+            view, packages, last_scan_day = _validate_deployment_response(
+                response_body,
+                f"{field}.response_body",
+                deployment_id,
+                deployments,
+                release_catalog,
+                highest_day,
+            )
+            expected_packages = sorted(
+                parsed["packages"],
+                key=lambda item: (item["ecosystem"], item["package"]),
+            )
+            if packages != expected_packages:
+                raise validation_error(f"{field} scan response packages do not match request")
+            if last_scan_day != parsed["day"]:
+                raise validation_error(f"{field} scan response last_scan_day does not match request")
+            _validate_scan_response_history(
+                view, packages, last_scan_day, parsed["day"],
+                deployment_id, deployments, changes,
+            )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for successful scans")
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "unknown_release"):
+                raise validation_error(f"{field} 409 response code is invalid for scans")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+            if code == "stale_time":
+                if unreleased_pairs:
+                    raise validation_error(f"{field}.unreleased_pairs must be empty for stale_time")
+            else:
+                if not unreleased_pairs:
+                    raise validation_error(f"{field} unknown_release refusal needs unreleased_pairs")
+                request_map = {
+                    (item["ecosystem"], item["package"]): item["version"]
+                    for item in parsed["packages"]
+                }
+                seen_unreleased = set()
+                for index, pair in enumerate(unreleased_pairs):
+                    sub = f"{field}.unreleased_pairs[{index}]"
+                    require_object(
+                        pair, ("ecosystem", "package", "version"), field=sub
+                    )
+                    eco = validate_ecosystem(pair["ecosystem"], f"{sub}.ecosystem")
+                    pkg = validate_package(pair["package"], f"{sub}.package")
+                    ver = validate_version(pair["version"], eco, f"{sub}.version")
+                    if (eco, pkg) in seen_unreleased:
+                        raise validation_error(
+                            f"{field}.unreleased_pairs has duplicate package"
+                        )
+                    seen_unreleased.add((eco, pkg))
+                    if request_map.get((eco, pkg)) != ver:
+                        raise validation_error(
+                            f"{sub} is not one of the request's package versions"
+                        )
+                    release = _find_release(release_catalog, eco, pkg, ver)
+                    release_day = release["day"] if release is not None else None
+                    if release_day is not None and release_day < request_highest_day:
+                        raise validation_error(
+                            f"{sub} was already released before this request could fail"
+                        )
+        return
+
+    if change_match:
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path changes is only reachable by ops")
+        deployment_id = validate_id(change_match.group(1), f"{field}.path deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.path references unknown deployment")
+        parsed = validate_change_body(request_body)
+        if status not in (200, 409):
+            raise validation_error(f"{field}.status is invalid for changes")
+        if status == 200:
+            view, packages, last_scan_day = _validate_deployment_response(
+                response_body,
+                f"{field}.response_body",
+                deployment_id,
+                deployments,
+                release_catalog,
+                highest_day,
+            )
+            if parsed["criticality"] is not None and view["criticality"] != parsed["criticality"]:
+                raise validation_error(f"{field} change response criticality does not match request")
+            if parsed["windows"] is not None and view["windows"] != parsed["windows"]:
+                raise validation_error(f"{field} change response windows do not match request")
+            _validate_change_response_history(
+                packages, last_scan_day, parsed["day"], deployment_id, scans
+            )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "stale_time":
+                raise validation_error(f"{field} 409 response code is invalid for changes")
+            if not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            _check_record_request_day(parsed["day"], request_highest_day, True, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
+        return
+
+    if path == "/plans":
+        if caller_key != "ops":
+            raise validation_error(f"{field}.path /plans is only reachable by ops")
+        parsed = validate_plan_body(request_body)
+        if status not in (201, 409):
+            raise validation_error(f"{field}.status is invalid for /plans")
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /plans")
+        if status == 201:
+            require_object(response_body, ("plan",), field=f"{field}.response_body")
+            plan = response_body["plan"]
+            seen_exploited = set()
+            last_exploited = None
+            for advisory_id in plan_exploited:
+                if type(advisory_id) is not str:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories entries must be strings"
+                    )
+                validate_id(advisory_id, f"{field}.plan_exploited_advisories")
+                if advisory_id in seen_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be unique"
+                    )
+                if last_exploited is not None and advisory_id < last_exploited:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories must be sorted"
+                    )
+                seen_exploited.add(advisory_id)
+                last_exploited = advisory_id
+                advisory = advisories.get(advisory_id)
+                if advisory is None or advisory["exploited_day"] is None:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories references an unexploited advisory"
+                    )
+            expected_plan = plans.get(str(parsed["day"]))
+            if expected_plan is None:
+                raise validation_error(f"{field} plan success record has no matching plan")
+            if type(plan) is not dict or plan != expected_plan:
+                raise validation_error(f"{field} plan response does not match stored plan")
+            if parsed["slots"] != expected_plan["slots"]:
+                raise validation_error(f"{field} plan request slots do not match stored plan")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            if (
+                plan_event_seq
+                or plan_release_count
+                or plan_change_count
+                or plan_exploited
+            ):
+                raise validation_error(f"{field} plan refusal context fields must be zero")
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code not in ("stale_time", "already_planned"):
+                raise validation_error(f"{field} 409 response code is invalid for /plans")
+            if code == "stale_time" and not (parsed["day"] < highest_day):
+                raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            if code == "already_planned" and str(parsed["day"]) not in plans:
+                raise validation_error(f"{field} already_planned record has no matching plan")
+            _check_record_request_day(
+                parsed["day"], request_highest_day, code == "stale_time", field
+            )
+        return
+
+    raise validation_error(f"{field}.path is not a supported idempotent endpoint")
+
+
+def _validate_idempotency(
+    raw: Any,
+    teams: dict[str, dict],
+    deployments: dict[str, dict],
+    release_catalog: dict,
+    releases: list[dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    changes: list[dict],
+    plans: dict[str, dict],
+    token_changes: list[dict],
+    used_tokens: set[str],
+    highest_day: int,
+) -> dict:
+    if type(raw) is not dict:
+        raise validation_error("state.idempotency must be an object")
+    idempotency = {}
+    token_success_list = []
+    release_success_list = []
+    advisory_success_list = []
+    exploited_success_list = []
+    scan_success_list = []
+    change_success_groups: dict[tuple, list[int]] = {}
+    plan_success_days = []
+
+    for caller_key, scope in raw.items():
+        if type(caller_key) is not str:
+            raise validation_error("state.idempotency caller scope must be a string")
+        if caller_key in ("ops", "feed", "scanner"):
+            pass
+        elif caller_key.startswith("team:"):
+            team_id = validate_id(caller_key[len("team:"):], "state.idempotency caller team_id")
+            if team_id not in teams:
+                raise validation_error("state.idempotency references unknown team scope")
+        else:
+            raise validation_error("state.idempotency has an invalid caller scope")
+        if type(scope) is not dict or len(scope) == 0:
+            raise validation_error("state.idempotency caller scopes must be non-empty objects")
+        new_scope = {}
+        for key, record in scope.items():
+            if type(key) is not str or not (1 <= len(key) <= 200):
+                raise validation_error("state.idempotency keys must be strings of 1 to 200 characters")
+            _validate_idempotency_record(
+                caller_key,
+                key,
+                record,
+                teams,
+                deployments,
+                release_catalog,
+                releases,
+                advisories,
+                scans,
+                changes,
+                plans,
+                used_tokens,
+                highest_day,
+            )
+            new_scope[key] = record
+            path = record["path"]
+            body = record["request_body"]
+            status = record["status"]
+            if path == "/tokens" and status == 200:
+                parsed = validate_token_body(body)
+                if parsed["kind"] == "role":
+                    token_success_list.append((parsed["role"], None, parsed["token"], parsed["day"]))
+                else:
+                    token_success_list.append(("team", parsed["team_id"], parsed["token"], parsed["day"]))
+            elif path == "/releases" and status == 201:
+                parsed = validate_release_body(body)
+                release_success_list.append(
+                    (
+                        parsed["ecosystem"],
+                        parsed["package"],
+                        parsed["version"],
+                        parsed["day"],
+                    )
+                )
+            elif path == "/advisories" and status == 201:
+                parsed = validate_advisory_body(body)
+                advisory_success_list.append(parsed["advisory_id"])
+            elif _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path) and status == 200:
+                match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
+                exploited_success_list.append(match.group(1))
+            elif _SCAN_PATH_RE.fullmatch(path) and status == 200:
+                match = _SCAN_PATH_RE.fullmatch(path)
+                parsed = validate_scan_body(body)
+                packages_sig = tuple(
+                    (item["ecosystem"], item["package"], item["version"])
+                    for item in sorted(
+                        parsed["packages"],
+                        key=lambda item: (item["ecosystem"], item["package"]),
+                    )
+                )
+                scan_success_list.append((match.group(1), parsed["day"], packages_sig))
+            elif _CHANGE_PATH_RE.fullmatch(path) and status == 200:
+                match = _CHANGE_PATH_RE.fullmatch(path)
+                parsed = validate_change_body(body)
+                view = record["response_body"]["deployment"]
+                group_key = (
+                    match.group(1),
+                    parsed["day"],
+                    view["criticality"],
+                    tuple(view["windows"]),
+                )
+                requirement = 0
+                if parsed["criticality"] is None:
+                    requirement |= 1
+                if parsed["windows"] is None:
+                    requirement |= 2
+                change_success_groups.setdefault(group_key, []).append(requirement)
+            elif path == "/plans" and status == 201:
+                parsed = validate_plan_body(body)
+                plan_success_days.append(parsed["day"])
+        idempotency[caller_key] = new_scope
+
+    token_success = set(token_success_list)
+    if len(token_success) != len(token_success_list):
+        raise validation_error("duplicate token rotation success records")
+    change_success = {
+        (c["role"], c["team_id"], c["new_token"], c["day"]) for c in token_changes
+    }
+    if token_success != change_success:
+        raise validation_error("token history and idempotency success records disagree")
+    release_success = set(release_success_list)
+    if len(release_success) != len(release_success_list):
+        raise validation_error("duplicate release success records")
+    if release_success != {
+        (r["ecosystem"], r["package"], r["version"], r["day"]) for r in releases
+    }:
+        raise validation_error("releases and idempotency success records disagree")
+    advisory_success = set(advisory_success_list)
+    if len(advisory_success) != len(advisory_success_list):
+        raise validation_error("duplicate advisory success records")
+    if advisory_success != set(advisories.keys()):
+        raise validation_error("advisories and idempotency success records disagree")
+    exploited_success = set(exploited_success_list)
+    if len(exploited_success) != len(exploited_success_list):
+        raise validation_error("duplicate exploited success records")
+    if exploited_success != {
+        advisory_id for advisory_id, adv in advisories.items() if adv["exploited_day"] is not None
+    }:
+        raise validation_error("exploited advisories and idempotency success records disagree")
+
+    scan_history_sig = sorted(
+        (
+            scan["deployment_id"],
+            scan["day"],
+            tuple(
+                (item["ecosystem"], item["package"], item["version"])
+                for item in scan["packages"]
+            ),
+        )
+        for scan in scans
+        if scan["source"] == "direct"
+    )
+    if sorted(scan_success_list) != scan_history_sig:
+        raise validation_error("scan history and idempotency success records disagree")
+    change_history_groups: dict[tuple, list[int]] = {}
+    for change in changes:
+        group_key = (
+            change["deployment_id"],
+            change["day"],
+            change["criticality"],
+            tuple(change["windows"]),
+        )
+        capability = 0
+        if change["previous_criticality"] == change["criticality"]:
+            capability |= 1
+        if change["previous_windows"] == change["windows"]:
+            capability |= 2
+        change_history_groups.setdefault(group_key, []).append(capability)
+    if set(change_success_groups.keys()) != set(change_history_groups.keys()):
+        raise validation_error("change history and idempotency success records disagree")
+    for group_key, requirements in change_success_groups.items():
+        capabilities = change_history_groups[group_key]
+        if len(requirements) != len(capabilities):
+            raise validation_error("change history and idempotency success records disagree")
+        cap_counts = [0, 0, 0, 0]
+        req_counts = [0, 0, 0, 0]
+        for cap in capabilities:
+            cap_counts[cap] += 1
+        for req in requirements:
+            req_counts[req] += 1
+        if req_counts[3] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[3]
+        use = min(req_counts[1], cap_counts[1])
+        req_counts[1] -= use
+        cap_counts[1] -= use
+        if req_counts[1] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[1]
+        use = min(req_counts[2], cap_counts[2])
+        req_counts[2] -= use
+        cap_counts[2] -= use
+        if req_counts[2] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[2]
+        if req_counts[0] > sum(cap_counts):
+            raise validation_error("change request omitted fields do not match prior values")
+    if len(set(plan_success_days)) != len(plan_success_days):
+        raise validation_error("duplicate plan success records")
+    if {str(day) for day in plan_success_days} != set(plans.keys()):
+        raise validation_error("plans and idempotency success records disagree")
+    return idempotency
+
+
+def validate_state(state: Any) -> dict:
+    if type(state) is not dict:
+        raise validation_error("state must be an object")
+    if set(state.keys()) != set(STATE_KEYS):
+        missing = sorted(set(STATE_KEYS) - set(state.keys()))
+        extra = sorted(set(state.keys()) - set(STATE_KEYS))
+        raise validation_error(f"state has invalid fields (missing={missing}, extra={extra})")
+
+    highest_day = validate_day(state["highest_day"], "state.highest_day")
+
+    token_fields = ("feed_token", "scanner_token", "ops_token")
+    role_tokens = {}
+    for key in token_fields:
+        value = state[key]
+        if value is not None:
+            role_tokens[key] = validate_token(value, f"state.{key}")
+    if role_tokens and len(role_tokens) != 3:
+        raise validation_error("state token fields must be all set or all null")
+    initialized = len(role_tokens) == 3
+
+    teams_raw = state["teams"]
+    if type(teams_raw) is not dict:
+        raise validation_error("state.teams must be an object")
+    current_tokens = set(role_tokens.values())
+    if len(current_tokens) != len(role_tokens):
+        raise validation_error("state role tokens must be unique")
+    teams = {}
+    for team_id, team in teams_raw.items():
+        validate_id(team_id, "state.teams key")
+        field = f"state.teams[{team_id}]"
+        require_object(team, ("team_id", "token"), field=field)
+        validate_id(team["team_id"], f"{field}.team_id")
+        if team["team_id"] != team_id:
+            raise validation_error(f"{field}.team_id must match its map key")
+        token = validate_token(team["token"], f"{field}.token")
+        if token in current_tokens:
+            raise validation_error("state current tokens must be unique")
+        current_tokens.add(token)
+        teams[team_id] = {"team_id": team_id, "token": token}
+
+    releases = _validate_releases(state["releases"], highest_day)
+    release_catalog = _build_release_catalog(releases)
+    advisories = _validate_advisories(state["advisories"], highest_day)
+    deployments = _validate_deployments(
+        state["deployments"], teams, release_catalog, highest_day
+    )
+    scans = _validate_scans(state["scans"], deployments, release_catalog, highest_day)
+    changes = _validate_changes(state["changes"], deployments, highest_day)
+
+    if not initialized:
+        if highest_day != 0:
+            raise validation_error("uninitialized state must have highest_day 0")
+        if type(state["plans"]) is not dict or state["plans"] != {}:
+            raise validation_error("uninitialized state must have empty plans")
+        if teams or deployments or releases or advisories or scans or changes:
+            raise validation_error("uninitialized state must not contain teams or records")
+        if type(state["used_tokens"]) is not list or state["used_tokens"] != []:
+            raise validation_error("uninitialized state must have empty used_tokens")
+        if type(state["token_changes"]) is not list or state["token_changes"] != []:
+            raise validation_error("uninitialized state must have empty token_changes")
+        if type(state["idempotency"]) is not dict or state["idempotency"] != {}:
+            raise validation_error("uninitialized state must have empty idempotency")
+        if state["exposures"] not in ([], {}):
+            raise validation_error("uninitialized state must have no exposures")
+        state["exposures"] = {}
+        return state
+
+    plans = _validate_plans(
+        state["plans"],
+        deployments,
+        release_catalog,
+        scans,
+        changes,
+        highest_day,
+    )
+    _validate_event_timeline(advisories, scans)
+    token_changes, used_list, used_set = _validate_token_changes(
+        state["token_changes"], teams, role_tokens, highest_day, state["used_tokens"]
+    )
+    exposures = _validate_exposures(
+        state["exposures"], deployments, advisories, scans, highest_day
+    )
+
+    max_recorded_day = 0
+    for release in releases:
+        max_recorded_day = max(max_recorded_day, release["day"])
+    for advisory in advisories.values():
+        max_recorded_day = max(max_recorded_day, advisory["published_day"])
+        if advisory["exploited_day"] is not None:
+            max_recorded_day = max(max_recorded_day, advisory["exploited_day"])
+    for change in token_changes:
+        max_recorded_day = max(max_recorded_day, change["day"])
+    for scan in scans:
+        max_recorded_day = max(max_recorded_day, scan["day"])
+    for change in changes:
+        max_recorded_day = max(max_recorded_day, change["day"])
+    for plan in plans.values():
+        max_recorded_day = max(max_recorded_day, plan["day"])
+    if highest_day != max_recorded_day:
+        raise validation_error("state.highest_day does not match the highest recorded day")
+
+    idempotency = _validate_idempotency(
+        state["idempotency"],
+        teams,
+        deployments,
+        release_catalog,
+        releases,
+        advisories,
+        scans,
+        changes,
+        plans,
+        token_changes,
+        used_set,
+        highest_day,
+    )
+    plan_contexts: dict[str, tuple[int, int, int, tuple[str, ...]]] = {}
+    for scope in idempotency.values():
+        for record in scope.values():
+            if record["path"] == "/plans" and record["status"] == 201:
+                plan_day_key = str(record["request_body"]["day"])
+                plan_contexts[plan_day_key] = (
+                    record["plan_event_seq"],
+                    record["plan_release_count"],
+                    record["plan_change_count"],
+                    tuple(record["plan_exploited_advisories"]),
+                )
+    _validate_plan_policies(
+        plans, plan_contexts, deployments, releases, advisories, scans, changes
+    )
+
+    state["releases"] = releases
+    state["advisories"] = advisories
+    state["deployments"] = deployments
+    state["scans"] = scans
+    state["changes"] = changes
+    state["token_changes"] = token_changes
+    state["exposures"] = exposures
+    state["plans"] = plans
+    state["idempotency"] = idempotency
+    return state
+
+
+def validate_export_document(doc: Any) -> dict:
+    require_object(doc, ("format", "version", "schema", "checksum", "state"))
+    if type(doc["format"]) is not str or doc["format"] != FORMAT:
+        raise validation_error("unsupported export format")
+    if not is_int(doc["version"]) or doc["version"] != VERSION:
+        raise validation_error("unsupported export version")
+    if type(doc["schema"]) is not str or doc["schema"] != SCHEMA:
+        raise validation_error("unsupported export schema")
+    checksum = doc["checksum"]
+    if type(checksum) is not str or _CHECKSUM_RE.fullmatch(checksum) is None:
+        raise validation_error("invalid export checksum")
+    expected = _checksum_for(doc["format"], doc["version"], doc["schema"], doc["state"])
+    if checksum != expected:
+        raise validation_error("export checksum mismatch")
+    return validate_state(doc["state"])
+
+
+def _apply_op(state: dict, op: dict) -> None:
+    kind = op.get("op")
+    path = op.get("path")
+    if not isinstance(path, list) or not path or any(type(part) is not str for part in path):
+        raise ValueError("invalid journal op path")
+    if kind == "set":
+        if "value" not in op:
+            raise ValueError("set op missing value")
+        value = op["value"]
+        if len(path) == 1:
+            state[path[0]] = value
+            return
+        current = state
+        for part in path[:-1]:
+            nxt = current.get(part)
+            if nxt is None:
+                nxt = {}
+                current[part] = nxt
+            if type(nxt) is not dict:
+                raise ValueError("set op parent is not an object")
+            current = nxt
+        current[path[-1]] = value
+    elif kind == "append":
+        if "value" not in op:
+            raise ValueError("append op missing value")
+        current = state
+        for part in path:
+            current = current[part]
+        if type(current) is not list:
+            raise ValueError("append op target is not a list")
+        current.append(op["value"])
+    elif kind == "del":
+        current = state
+        for part in path[:-1]:
+            current = current[part]
+        if type(current) is not dict:
+            raise ValueError("del op parent is not an object")
+        del current[path[-1]]
+    else:
+        raise ValueError("unknown journal op")
+
+
+def _apply_ops(state: dict, ops: list) -> None:
+    if type(ops) is not list:
+        raise ValueError("journal ops must be a list")
+    for op in ops:
+        if type(op) is not dict:
+            raise ValueError("journal op must be an object")
+        _apply_op(state, op)
+
+
+class Mutation:
+    """Collects incremental state mutations for one atomic durable commit."""
+
+    def __init__(self, store: "StateStore") -> None:
+        self.store = store
+        self.ops: list[dict] = []
+
+    def set(self, path: list[str], value: Any) -> None:
+        op = {"op": "set", "path": list(path), "value": value}
+        _apply_op(self.store.state, op)
+        self.ops.append(op)
+
+    def append(self, path: list[str], value: Any) -> None:
+        op = {"op": "append", "path": list(path), "value": value}
+        _apply_op(self.store.state, op)
+        self.ops.append(op)
+
+    def delete(self, path: list[str]) -> None:
+        op = {"op": "del", "path": list(path)}
+        _apply_op(self.store.state, op)
+        self.ops.append(op)
+
+    def accept_day(self, day: int, status: int) -> None:
+        if status in (200, 201) and day > self.store.state["highest_day"]:
+            self.set(["highest_day"], day)
+
+
+class StateStore:
+    """Single-process state store with a global lock and an incremental journal."""
+
+    def __init__(self, data_dir: str) -> None:
+        self.data_dir = data_dir
+        self.state_path = os.path.join(data_dir, "state.json")
+        self.journal_path = os.path.join(data_dir, "journal.log")
+        self.lock = threading.Lock()
+        self.state: dict = {}
+        self.generation = ""
+        self.seq = 0
+        self._exposure_keys_cache: list[str] | None = None
+        self._plan_candidates_cache = None
+        self._summary_cache: bytes | None = None
+        os.makedirs(data_dir, exist_ok=True)
+        self._load()
+        self._ensure_journal()
+
+    def _write_snapshot(self, generation: str, state: dict) -> None:
+        wrapper = {
+            "generation": generation,
+            "document": make_export_document(state),
+        }
+        payload = canonical_json(wrapper)
+        temp_path = f"{self.state_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(temp_path, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.state_path)
+            dir_fd = os.open(self.data_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            try:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+
+    def _truncate_journal(self) -> None:
+        fd = os.open(self.journal_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _ensure_journal(self) -> None:
+        if not os.path.exists(self.journal_path):
+            fd = os.open(self.journal_path, os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            dir_fd = os.open(self.data_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+    def _replace_journal_bytes(self, payload: bytes) -> None:
+        temp_path = f"{self.journal_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(temp_path, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.journal_path)
+            dir_fd = os.open(self.data_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            try:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+
+    def _load(self) -> None:
+        if os.path.exists(self.state_path):
+            with open(self.state_path, "rb") as handle:
+                raw = handle.read()
+            try:
+                doc = parse_strict_json(raw)
+            except StrictJsonError as exc:
+                raise RuntimeError(f"corrupt state file {self.state_path}: {exc}") from exc
+            try:
+                if (
+                    type(doc) is dict
+                    and set(doc.keys()) == {"generation", "document"}
+                ):
+                    generation = doc["generation"]
+                    if type(generation) is not str or generation == "":
+                        raise validation_error("invalid snapshot generation")
+                    state = validate_export_document(doc["document"])
+                else:
+                    generation = "legacy"
+                    state = validate_export_document(doc)
+            except Exception as exc:
+                raise RuntimeError(f"invalid state file {self.state_path}: {exc}") from exc
+        else:
+            state = empty_state()
+            generation = uuid.uuid4().hex
+
+        seq, kept_payload, needs_cleanup = self._replay_journal(generation, state)
+        if needs_cleanup:
+            self._replace_journal_bytes(kept_payload)
+        if seq > 0:
+            try:
+                state = validate_export_document(make_export_document(state))
+            except Exception as exc:
+                raise RuntimeError(f"invalid state after journal replay: {exc}") from exc
+        self.state = state
+        self.generation = generation
+        self.seq = seq
+
+    def _replay_journal(self, generation: str, state: dict) -> tuple[int, bytes, bool]:
+        if not os.path.exists(self.journal_path):
+            return 0, b"", False
+        with open(self.journal_path, "rb") as handle:
+            raw = handle.read()
+        if raw == b"":
+            return 0, b"", False
+
+        parts = raw.split(b"\n")
+        complete_lines = parts[:-1]
+        expected_seq = 0
+        kept_chunks = []
+        for index, raw_line in enumerate(complete_lines):
+            is_last = index == len(complete_lines) - 1
+            try:
+                entry = parse_strict_json(raw_line)
+                if type(entry) is not dict or set(entry.keys()) != {"seq", "generation", "ops"}:
+                    raise ValueError("invalid journal entry shape")
+                if type(entry["seq"]) is not int or type(entry["generation"]) is not str:
+                    raise ValueError("invalid journal entry fields")
+                if entry["generation"] != generation:
+                    continue
+                if entry["seq"] != expected_seq + 1:
+                    raise ValueError("journal sequence mismatch")
+                _apply_ops(state, entry["ops"])
+                expected_seq = entry["seq"]
+                kept_chunks.append(raw_line + b"\n")
+            except Exception as exc:
+                if is_last:
+                    break
+                raise RuntimeError(f"corrupt journal entry at line {index}: {exc}") from exc
+
+        kept_payload = b"".join(kept_chunks)
+        needs_cleanup = kept_payload != raw
+        return expected_seq, kept_payload, needs_cleanup
+
+    def _append_journal_entry(self, entry: dict) -> None:
+        line = canonical_json(entry) + b"\n"
+        fd = os.open(self.journal_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            view = memoryview(line)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short journal write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def begin(self) -> Mutation:
+        return Mutation(self)
+
+    def commit(self, tx: Mutation) -> None:
+        if not tx.ops:
+            return
+        entry = {
+            "seq": self.seq + 1,
+            "generation": self.generation,
+            "ops": tx.ops,
+        }
+        self._append_journal_entry(entry)
+        self.seq += 1
+        self._summary_cache = None
+        for op in tx.ops:
+            if not isinstance(op, dict) or not op.get("path"):
+                continue
+            collection = op["path"][0]
+            if collection == "exposures":
+                self._exposure_keys_cache = None
+            if collection in ("deployments", "exposures", "advisories", "releases"):
+                self._plan_candidates_cache = None
+
+    def get_plan_candidates(self, builder):
+        if self._plan_candidates_cache is None:
+            self._plan_candidates_cache = builder()
+        return self._plan_candidates_cache
+
+    def sorted_exposure_keys(self) -> list[str]:
+        if self._exposure_keys_cache is None:
+            exposures = self.state["exposures"]
+            self._exposure_keys_cache = sorted(
+                exposures.keys(),
+                key=lambda key: (exposures[key]["deployment_id"], exposures[key]["advisory_id"]),
+            )
+        return self._exposure_keys_cache
+
+    def _replace_state(self, new_state: dict) -> None:
+        generation = uuid.uuid4().hex
+        self._write_snapshot(generation, new_state)
+        self._truncate_journal()
+        self.state = new_state
+        self.generation = generation
+        self.seq = 0
+        self._exposure_keys_cache = None
+        self._plan_candidates_cache = None
+        self._summary_cache = None
+
+    def reset(self, body: Any) -> None:
+        new_state = validate_reset_body(body)
+        self._replace_state(new_state)
+
+    def export_document(self) -> dict:
+        return make_export_document(self.state)
+
+    def export_bytes(self) -> bytes:
+        return canonical_json(make_export_document(self.state))
+
+    def import_document(self, doc: Any) -> None:
+        new_state = validate_export_document(doc)
+        self._replace_state(new_state)
