@@ -3993,9 +3993,6 @@ def _validate_idempotency_record(
                     raise validation_error(
                         f"{field} stale_time refusal day is not below the late-scan floor"
                     )
-                _check_record_request_day(
-                    parsed["day"], request_highest_day, True, field
-                )
             else:
                 if parsed["day"] < minimum_scan_day:
                     raise validation_error(

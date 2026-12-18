@@ -516,6 +516,73 @@ class Stage3TakeoverTests(Base):
                 self.assertEqual(again.export_bytes(), raw)
                 self.assertEqual(again.state["takeover_floor"], 5)
 
+    def test_stage3_takeover_floor_includes_future_day_refusals(self):
+        doc = self.build_stage3_document()
+        old_state = copy.deepcopy(doc["state"])
+        # Add a stage-3 refusal recorded on a future day (higher than highest_day).
+        old_state["idempotency"]["feed"]["future-refusal"] = {
+            "path": "/releases",
+            "request_body": {"package": "libz", "version": "1.0.0", "day": 10},
+            "status": 409,
+            "response_body": {
+                "error": {
+                    "code": "already_released",
+                    "message": "package version is already released",
+                }
+            },
+            "request_highest_day": 5,
+            "unreleased_pairs": [],
+            "plan_event_seq": 0,
+            "plan_release_count": 0,
+            "plan_change_count": 0,
+            "plan_exploited_advisories": [],
+            "request_yank_count": 0,
+            "request_freeze_count": 0,
+        }
+        doc2 = self._recompute(doc, old_state)
+        with tempfile.TemporaryDirectory() as target_dir:
+            target = StateStore(target_dir)
+            status, payload = store_call(
+                target, "POST", "/_test/import", {}, json.dumps(doc2).encode()
+            )
+            self.assertEqual(status, 204, payload)
+            self.assertEqual(target.state["takeover_floor"], 10)
+            c = Client(target)
+            # Floor uses the recorded future-day refusal (10), beyond highest_day 5.
+            for day in (5, 9):
+                status, payload = c.call(
+                    "POST",
+                    "/deployments/d1/scans",
+                    token="scanner-token",
+                    key=f"floor-{day}",
+                    body={"day": day, "packages": [{"package": "libz", "version": "1.0.0"}]},
+                )
+                c.assert_error(status, payload, 409, "stale_time")
+            # Raise highest day to 10 with a new accepted request so known=10 is in range.
+            c.post(
+                "/releases",
+                "feed-token",
+                {"package": "other", "version": "1.0.0", "day": 10},
+                201,
+                key="raise-10",
+            )
+            status, payload = c.call(
+                "GET", "/exposures", token="ops-token", query="as_of=3&known=9"
+            )
+            c.assert_error(status, payload, 422, "validation_failed")
+            status, payload = c.call(
+                "GET", "/exposures", token="ops-token", query="as_of=3&known=10"
+            )
+            self.assertEqual(status, 200, payload)
+            raw = target.export_bytes()
+            with tempfile.TemporaryDirectory() as again_dir:
+                again = StateStore(again_dir)
+                self.assertEqual(
+                    store_call(again, "POST", "/_test/import", {}, raw)[0], 204
+                )
+                self.assertEqual(again.export_bytes(), raw)
+                self.assertEqual(again.state["takeover_floor"], 10)
+
     def test_forged_stage3_documents_rejected_strictly(self):
         doc = self.build_stage3_document()
         target_dir = tempfile.mkdtemp(dir=self._tmp.name)

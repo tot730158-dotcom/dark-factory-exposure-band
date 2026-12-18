@@ -66,6 +66,28 @@ def _checksum_for(format_value: str, version_value: int, schema_value: str, stat
     return f"sha256:{digest}"
 
 
+def _records_max_day(records: list[dict]) -> int:
+    maximum = 0
+    for record in records:
+        stack = [record]
+        while stack:
+            current = stack.pop()
+            if type(current) is dict:
+                for record_key, item in current.items():
+                    if type(record_key) is str and (
+                        record_key == "day" or record_key.endswith("_day")
+                    ):
+                        if type(item) is int and item > maximum:
+                            maximum = item
+                    if type(item) in (dict, list):
+                        stack.append(item)
+            elif type(current) is list:
+                for item in current:
+                    if type(item) in (dict, list):
+                        stack.append(item)
+    return maximum
+
+
 def _validate_raw_structure(raw: Any) -> None:
     if type(raw) is not dict:
         raise validation_error("state must be an object")
@@ -193,8 +215,6 @@ def convert_stage3_document(doc: Any) -> dict:
     state["amendments"] = []
     state["withdrawals"] = []
     state["acceptances"] = []
-    if raw["highest_day"] > 0:
-        state["takeover_floor"] = raw["highest_day"]
     for advisory in state["advisories"].values():
         advisory["published_ranges"] = _clone(advisory["ranges"])
         advisory["published_severity"] = advisory["severity"]
@@ -209,6 +229,7 @@ def convert_stage3_document(doc: Any) -> dict:
         scan["accept_seq"] = 0
     for change in state["changes"]:
         change["accept_seq"] = 0
+    all_records = []
     for scope in state["idempotency"].values():
         for record in scope.values():
             record["request_acceptance_count"] = 0
@@ -218,4 +239,8 @@ def convert_stage3_document(doc: Any) -> dict:
                     raise validation_error(
                         f"state.idempotency legacy marker {optional} must be true"
                     )
+            all_records.append(record)
+    recorded_floor = _records_max_day(all_records)
+    if recorded_floor > 0:
+        state["takeover_floor"] = recorded_floor
     return state
