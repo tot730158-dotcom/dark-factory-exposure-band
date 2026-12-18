@@ -594,6 +594,22 @@ class ScanEndpointTests(W3Base):
             key="idem", body=scan_body,
         )
         self.assert_error(st, payload, 409, "idempotency_key_reuse")
+        # Valid export containing a refusal that later became released/older-than-highest
+        # must still roundtrip and replay.
+        doc = self.export()
+        fresh = self.start_server()
+        st, payload = api_call(fresh.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(st, 204, payload)
+        self.assertEqual(self.export(fresh), doc)
+        st, payload = api_call(
+            fresh.port, "POST", "/deployments/d1/scans", token="scanner-new",
+            key="unk-key", body={"day": 5, "packages": [{"package": "x", "version": "1.0.0"}]},
+        )
+        self.assert_error(st, payload, 409, "unknown_release")
+        st, payload = api_call(
+            fresh.port, "GET", "/deployments/d1", token="team-token-1"
+        )
+        self.assertEqual(st, 200)
 
 
 class DeploymentAndChangeTests(W3Base):
@@ -744,6 +760,7 @@ class DeploymentAndChangeTests(W3Base):
         changes = doc["state"]["changes"]
         self.assertEqual(changes[-1], {
             "deployment_id": "d1", "day": 9, "criticality": 4, "windows": [0],
+            "previous_criticality": 2, "previous_windows": [0],
         })
         self.assertEqual(doc["state"]["deployments"]["d1"]["criticality"], 4)
         self.assertEqual(doc["state"]["deployments"]["d1"]["windows"], [0])
@@ -1179,13 +1196,16 @@ class PersistenceAndImportTests(W3Base):
             "deployment_id": "d2", "day": 9, "packages": [], "source": "direct"}))
         # Changes invariants.
         forge(lambda s: s["changes"].append({
-            "deployment_id": "d1", "day": 6, "criticality": 1, "windows": [0]}))
+            "deployment_id": "d1", "day": 6, "criticality": 1, "windows": [0],
+            "previous_criticality": 5, "previous_windows": [1, 4]}))
         forge(lambda s: s["changes"][0].__setitem__("criticality", 2))
         forge(lambda s: s["changes"][0].__setitem__("deployment_id", "missing"))
         forge(lambda s: s["changes"].append({
-            "deployment_id": "d2", "day": 5, "criticality": 2, "windows": [0]}))
+            "deployment_id": "d2", "day": 5, "criticality": 2, "windows": [0],
+            "previous_criticality": 5, "previous_windows": [6]}))
         forge(lambda s: s["changes"].append({
-            "deployment_id": "d2", "day": 8, "criticality": 2, "windows": [0]}))
+            "deployment_id": "d2", "day": 8, "criticality": 2, "windows": [0],
+            "previous_criticality": 5, "previous_windows": [6]}))
         # Exposures invariants.
         forge(lambda s: s["exposures"].pop("d1/A1"))
         forge(lambda s: s["exposures"].__setitem__(
@@ -1214,6 +1234,18 @@ class PersistenceAndImportTests(W3Base):
         forge(lambda s: s["idempotency"]["ops"].pop("c1"))
         forge(lambda s: s["idempotency"]["scanner"]["s-unk"]["response_body"]["error"].__setitem__(
             "code", "already_released"))
+        # unknown_release refusal must name an unreleased (at refusal) pair and satisfy day >= highest_before.
+        forge(lambda s: s["idempotency"]["scanner"]["s-unk"]["request_body"].__setitem__(
+            "packages", [{"package": "p", "version": "1.1.0"}]))
+        forge(lambda s: s["idempotency"]["scanner"]["s-unk"]["request_body"].__setitem__("day", 1))
+        forge(lambda s: s["idempotency"]["scanner"]["s-unk"]["unreleased_pairs"][0].__setitem__(
+            "version", "1.1.0"))
+        # Change success request must reflect provided/omitted fields against the response/history.
+        forge(lambda s: s["idempotency"]["ops"]["c1"]["request_body"].__setitem__(
+            "criticality", 4))
+        forge(lambda s: s["idempotency"]["ops"]["c1"]["request_body"].pop("criticality"))
+        forge(lambda s: s["idempotency"]["ops"]["c1"]["request_body"].__setitem__(
+            "windows", [4, 1]))
         forge(lambda s: s["idempotency"]["ops"]["c-stale"]["request_body"].__setitem__("day", 8))
         forge(lambda s: s["idempotency"]["scanner"]["s2"].__setitem__("path", "/bad"))
         # Move a scanner success record under feed scope is invalid.

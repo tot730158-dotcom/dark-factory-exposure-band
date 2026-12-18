@@ -74,10 +74,42 @@ _ADVISORY_STATE_KEYS = (
     "exploited_day",
 )
 _SCAN_KEYS = ("deployment_id", "day", "packages", "source")
-_CHANGE_KEYS = ("deployment_id", "day", "criticality", "windows")
+_CHANGE_KEYS = (
+    "deployment_id",
+    "day",
+    "criticality",
+    "windows",
+    "previous_criticality",
+    "previous_windows",
+)
 _EXPOSURE_KEYS = ("deployment_id", "advisory_id", "opened_day", "fix_by", "version")
 _TOKEN_CHANGE_KEYS = ("role", "team_id", "old_token", "new_token", "day")
-_IDEMPOTENCY_RECORD_KEYS = ("path", "request_body", "status", "response_body")
+_IDEMPOTENCY_RECORD_KEYS = (
+    "path",
+    "request_body",
+    "status",
+    "response_body",
+    "request_highest_day",
+    "unreleased_pairs",
+)
+
+
+def _check_record_request_day(
+    request_day: int,
+    request_highest_day: int,
+    stale_refusal: bool,
+    field: str,
+) -> None:
+    if stale_refusal:
+        if not (request_day < request_highest_day):
+            raise validation_error(
+                f"{field} stale_time refusal day is not below its request highest day"
+            )
+    else:
+        if not (request_day >= request_highest_day):
+            raise validation_error(
+                f"{field} non-stale record day is below its request highest day"
+            )
 
 _CHECKSUM_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _ADVISORY_EXPLOITED_PATH_RE = re.compile(r"/advisories/([^/]+)/exploited")
@@ -417,6 +449,7 @@ def _validate_changes(
         raise validation_error("state.changes must be a list")
     changes = []
     latest: dict[str, dict] = {}
+    previous_by_deployment: dict[str, tuple[int, list[int]]] = {}
     last_day = -1
     for index, item in enumerate(raw):
         field = f"state.changes[{index}]"
@@ -432,12 +465,26 @@ def _validate_changes(
         last_day = day
         criticality = validate_criticality(item["criticality"], f"{field}.criticality")
         windows = validate_windows(item["windows"], f"{field}.windows")
+        previous_criticality = validate_criticality(
+            item["previous_criticality"], f"{field}.previous_criticality"
+        )
+        previous_windows = validate_windows(
+            item["previous_windows"], f"{field}.previous_windows"
+        )
         record = {
             "deployment_id": deployment_id,
             "day": day,
             "criticality": criticality,
             "windows": windows,
+            "previous_criticality": previous_criticality,
+            "previous_windows": previous_windows,
         }
+        previous = previous_by_deployment.get(deployment_id)
+        if previous is not None and previous != (previous_criticality, previous_windows):
+            raise validation_error(
+                f"{field} previous values do not match the deployment's previous change"
+            )
+        previous_by_deployment[deployment_id] = (criticality, windows)
         changes.append(record)
         latest[deployment_id] = record
 
@@ -775,6 +822,7 @@ def _validate_idempotency_record(
     deployments: dict[str, dict],
     release_pairs: set[tuple[str, str]],
     releases: list[dict],
+    release_days: dict[tuple[str, str], int],
     advisories: dict[str, dict],
     scans: list[dict],
     changes: list[dict],
@@ -793,6 +841,14 @@ def _validate_idempotency_record(
         raise validation_error(f"{field}.status must be an integer")
     if type(response_body) is not dict:
         raise validation_error(f"{field}.response_body must be an object")
+    request_highest_day = validate_day(
+        record["request_highest_day"], f"{field}.request_highest_day"
+    )
+    if request_highest_day > highest_day:
+        raise validation_error(f"{field}.request_highest_day exceeds highest_day")
+    unreleased_pairs = record["unreleased_pairs"]
+    if type(unreleased_pairs) is not list:
+        raise validation_error(f"{field}.unreleased_pairs must be a list")
 
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
@@ -815,12 +871,14 @@ def _validate_idempotency_record(
                 require_object(token_obj, ("team_id", "day"), field=f"{field}.response_body.token")
                 if token_obj["team_id"] != parsed["team_id"] or token_obj["day"] != parsed["day"]:
                     raise validation_error(f"{field} token response does not match request")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
         elif status == 404:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code != "not_found":
                 raise validation_error(f"{field} 404 response code must be not_found")
             if parsed["kind"] != "team" or parsed["team_id"] in teams:
                 raise validation_error(f"{field} 404 /tokens record is inconsistent with teams")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "token_taken"):
@@ -832,6 +890,9 @@ def _validate_idempotency_record(
                     raise validation_error(f"{field} token_taken record has unknown team")
                 if parsed["token"] not in used_tokens:
                     raise validation_error(f"{field} token_taken record token is not in used_tokens")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /tokens")
         return
 
     if path == "/releases":
@@ -857,6 +918,7 @@ def _validate_idempotency_record(
                 for r in releases
             ):
                 raise validation_error(f"{field} release success record has no matching release")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_released"):
@@ -868,6 +930,9 @@ def _validate_idempotency_record(
                 for r in releases
             ):
                 raise validation_error(f"{field} already_released record has no matching release")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /releases")
         return
 
     if path == "/advisories":
@@ -899,6 +964,7 @@ def _validate_idempotency_record(
                 or current["published_day"] != parsed["day"]
             ):
                 raise validation_error(f"{field} advisory success record disagrees with advisory state")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_exists"):
@@ -907,6 +973,9 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "already_exists" and parsed["advisory_id"] not in advisories:
                 raise validation_error(f"{field} already_exists record has no matching advisory")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /advisories")
         return
 
     if exploited_match:
@@ -925,6 +994,7 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} exploited success record day does not match state")
             if advisory != _advisory_view(current):
                 raise validation_error(f"{field} exploited response does not match advisory state")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_exploited"):
@@ -933,6 +1003,9 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} stale_time refusal day is not below highest_day")
             if code == "already_exploited" and advisories[path_id]["exploited_day"] is None:
                 raise validation_error(f"{field} already_exploited record has no exploited advisory")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for exploited")
         return
 
     if scan_match:
@@ -962,12 +1035,43 @@ def _validate_idempotency_record(
                 view, packages, last_scan_day, parsed["day"],
                 deployment_id, deployments, changes,
             )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for successful scans")
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "unknown_release"):
                 raise validation_error(f"{field} 409 response code is invalid for scans")
             if code == "stale_time" and not (parsed["day"] < highest_day):
                 raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            _check_record_request_day(parsed["day"], request_highest_day, code == "stale_time", field)
+            if code == "stale_time":
+                if unreleased_pairs:
+                    raise validation_error(f"{field}.unreleased_pairs must be empty for stale_time")
+            else:
+                if not unreleased_pairs:
+                    raise validation_error(f"{field} unknown_release refusal needs unreleased_pairs")
+                request_map = {
+                    item["package"]: item["version"] for item in parsed["packages"]
+                }
+                seen_unreleased = set()
+                for index, pair in enumerate(unreleased_pairs):
+                    sub = f"{field}.unreleased_pairs[{index}]"
+                    require_object(pair, ("package", "version"), field=sub)
+                    pkg = validate_package(pair["package"], f"{sub}.package")
+                    ver = validate_version(pair["version"], f"{sub}.version")
+                    if pkg in seen_unreleased:
+                        raise validation_error(f"{field}.unreleased_pairs has duplicate package")
+                    seen_unreleased.add(pkg)
+                    if request_map.get(pkg) != ver:
+                        raise validation_error(
+                            f"{sub} is not one of the request's package versions"
+                        )
+                    release_day = release_days.get((pkg, ver))
+                    if release_day is not None and release_day < request_highest_day:
+                        raise validation_error(
+                            f"{sub} was already released before this request could fail"
+                        )
         return
 
     if change_match:
@@ -988,15 +1092,25 @@ def _validate_idempotency_record(
                 release_pairs,
                 highest_day,
             )
+            if parsed["criticality"] is not None and view["criticality"] != parsed["criticality"]:
+                raise validation_error(f"{field} change response criticality does not match request")
+            if parsed["windows"] is not None and view["windows"] != parsed["windows"]:
+                raise validation_error(f"{field} change response windows do not match request")
             _validate_change_response_history(
                 packages, last_scan_day, parsed["day"], deployment_id, scans
             )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
         else:
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code != "stale_time":
                 raise validation_error(f"{field} 409 response code is invalid for changes")
             if not (parsed["day"] < highest_day):
                 raise validation_error(f"{field} stale_time refusal day is not below highest_day")
+            _check_record_request_day(parsed["day"], request_highest_day, True, field)
+            if unreleased_pairs:
+                raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
         return
 
     raise validation_error(f"{field}.path is not a supported idempotent endpoint")
@@ -1018,12 +1132,13 @@ def _validate_idempotency(
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
     idempotency = {}
+    release_days = {(r["package"], r["version"]): r["day"] for r in releases}
     token_success_list = []
     release_success_list = []
     advisory_success_list = []
     exploited_success_list = []
     scan_success_list = []
-    change_success_list = []
+    change_success_groups: dict[tuple, list[int]] = {}
 
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
@@ -1050,6 +1165,7 @@ def _validate_idempotency(
                 deployments,
                 release_pairs,
                 releases,
+                release_days,
                 advisories,
                 scans,
                 changes,
@@ -1087,14 +1203,18 @@ def _validate_idempotency(
                 match = _CHANGE_PATH_RE.fullmatch(path)
                 parsed = validate_change_body(body)
                 view = record["response_body"]["deployment"]
-                change_success_list.append(
-                    (
-                        match.group(1),
-                        parsed["day"],
-                        view["criticality"],
-                        tuple(view["windows"]),
-                    )
+                group_key = (
+                    match.group(1),
+                    parsed["day"],
+                    view["criticality"],
+                    tuple(view["windows"]),
                 )
+                requirement = 0
+                if parsed["criticality"] is None:
+                    requirement |= 1
+                if parsed["windows"] is None:
+                    requirement |= 2
+                change_success_groups.setdefault(group_key, []).append(requirement)
         idempotency[caller_key] = new_scope
 
     token_success = set(token_success_list)
@@ -1136,17 +1256,49 @@ def _validate_idempotency(
     )
     if sorted(scan_success_list) != scan_history_sig:
         raise validation_error("scan history and idempotency success records disagree")
-    change_history_sig = sorted(
-        (
+    change_history_groups: dict[tuple, list[int]] = {}
+    for change in changes:
+        group_key = (
             change["deployment_id"],
             change["day"],
             change["criticality"],
             tuple(change["windows"]),
         )
-        for change in changes
-    )
-    if sorted(change_success_list) != change_history_sig:
+        capability = 0
+        if change["previous_criticality"] == change["criticality"]:
+            capability |= 1
+        if change["previous_windows"] == change["windows"]:
+            capability |= 2
+        change_history_groups.setdefault(group_key, []).append(capability)
+    if set(change_success_groups.keys()) != set(change_history_groups.keys()):
         raise validation_error("change history and idempotency success records disagree")
+    for group_key, requirements in change_success_groups.items():
+        capabilities = change_history_groups[group_key]
+        if len(requirements) != len(capabilities):
+            raise validation_error("change history and idempotency success records disagree")
+        cap_counts = [0, 0, 0, 0]
+        req_counts = [0, 0, 0, 0]
+        for cap in capabilities:
+            cap_counts[cap] += 1
+        for req in requirements:
+            req_counts[req] += 1
+        if req_counts[3] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[3]
+        use = min(req_counts[1], cap_counts[1])
+        req_counts[1] -= use
+        cap_counts[1] -= use
+        if req_counts[1] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[1]
+        use = min(req_counts[2], cap_counts[2])
+        req_counts[2] -= use
+        cap_counts[2] -= use
+        if req_counts[2] > cap_counts[3]:
+            raise validation_error("change request omitted fields do not match prior values")
+        cap_counts[3] -= req_counts[2]
+        if req_counts[0] > sum(cap_counts):
+            raise validation_error("change request omitted fields do not match prior values")
     return idempotency
 
 

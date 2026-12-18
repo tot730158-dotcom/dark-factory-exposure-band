@@ -72,7 +72,18 @@ def _exposure_view(exposure: dict, advisory: dict, highest_day: int) -> dict:
     }
 
 
-def _store_refusal(store, caller, key, path, body, status, code, message):
+def _store_refusal(
+    store,
+    caller,
+    key,
+    path,
+    body,
+    status,
+    code,
+    message,
+    request_highest_day,
+    unreleased_pairs=None,
+):
     tx = store.begin()
     response = {"error": {"code": code, "message": message}}
     tx.set(
@@ -82,6 +93,8 @@ def _store_refusal(store, caller, key, path, body, status, code, message):
             "request_body": body,
             "status": status,
             "response_body": response,
+            "request_highest_day": request_highest_day,
+            "unreleased_pairs": list(unreleased_pairs or []),
         },
     )
     store.commit(tx)
@@ -109,8 +122,9 @@ def _run_idempotent(
     replay = check_repeated_idempotency(state, caller, key, path, body)
     if replay is not None:
         return replay[0], json_bytes(replay[1])
+    request_highest_day = state["highest_day"]
     day = parsed["day"]
-    if day < state["highest_day"]:
+    if day < request_highest_day:
         return _store_refusal(
             store,
             caller,
@@ -120,6 +134,7 @@ def _run_idempotent(
             409,
             "stale_time",
             "day is lower than the highest accepted day",
+            request_highest_day,
         )
     tx = store.begin()
     try:
@@ -128,8 +143,18 @@ def _run_idempotent(
         if tx.ops:
             raise
         if exc.status in (404, 409):
+            extra = getattr(exc, "idempotency_extra", None) or {}
             return _store_refusal(
-                store, caller, key, path, body, exc.status, exc.code, exc.message
+                store,
+                caller,
+                key,
+                path,
+                body,
+                exc.status,
+                exc.code,
+                exc.message,
+                request_highest_day,
+                extra.get("unreleased_pairs"),
             )
         raise
     tx.set(
@@ -139,6 +164,8 @@ def _run_idempotent(
             "request_body": body,
             "status": status,
             "response_body": response,
+            "request_highest_day": request_highest_day,
+            "unreleased_pairs": [],
         },
     )
     store.commit(tx)
@@ -340,12 +367,18 @@ def _handle_scans(
     def state_action(caller, parsed, context, tx):
         day = parsed["day"]
         release_pairs = {(r["package"], r["version"]) for r in state["releases"]}
-        for item in parsed["packages"]:
-            if (item["package"], item["version"]) not in release_pairs:
-                raise conflict(
-                    "unknown_release",
-                    "scan lists a package version that has not been released",
-                )
+        unreleased = [
+            {"package": item["package"], "version": item["version"]}
+            for item in parsed["packages"]
+            if (item["package"], item["version"]) not in release_pairs
+        ]
+        if unreleased:
+            exc = conflict(
+                "unknown_release",
+                "scan lists a package version that has not been released",
+            )
+            exc.idempotency_extra = {"unreleased_pairs": unreleased}
+            raise exc
         new_packages = sorted(
             ({"package": item["package"], "version": item["version"]} for item in parsed["packages"]),
             key=lambda item: item["package"],
@@ -465,6 +498,8 @@ def _handle_changes(
                 "day": day,
                 "criticality": criticality,
                 "windows": list(windows),
+                "previous_criticality": current["criticality"],
+                "previous_windows": list(current["windows"]),
             },
         )
         tx.accept_day(day, 200)
