@@ -9,6 +9,7 @@ class PlanCandidateIndex:
     def __init__(self, candidates: list[tuple]) -> None:
         self.candidates = candidates
         self._mod_buckets: dict[int, dict[int, list[tuple]]] = {}
+        self._non_plain_by_mod: dict[int, dict[tuple[str, str], list[tuple]]] = {}
 
     def _buckets_for_mod(self, day_mod: int) -> dict[int, list[tuple]]:
         buckets = self._mod_buckets.get(day_mod)
@@ -24,6 +25,24 @@ class PlanCandidateIndex:
                         bucket.append(candidate)
             self._mod_buckets[day_mod] = buckets
         return buckets
+
+    def _non_plain_for_mod(
+        self, day_mod: int
+    ) -> dict[tuple[str, str], list[tuple]]:
+        index = self._non_plain_by_mod.get(day_mod)
+        if index is None:
+            bit = 1 << day_mod
+            index = {}
+            for candidate in self.candidates:
+                if candidate[2] != "plain" and candidate[7] & bit:
+                    key = (candidate[2], candidate[3])
+                    bucket = index.get(key)
+                    if bucket is None:
+                        index[key] = [candidate]
+                    else:
+                        bucket.append(candidate)
+            self._non_plain_by_mod[day_mod] = index
+        return index
 
     def select(
         self,
@@ -56,7 +75,7 @@ class PlanCandidateIndex:
             if not sources:
                 continue
             pointers = [0] * len(sources)
-            while True:
+            while slot_count < slots:
                 best_index = None
                 best_candidate = None
                 for source_index, (source, must_be_overdue) in enumerate(sources):
@@ -91,21 +110,10 @@ class PlanCandidateIndex:
                 pair = (deployment_id, ecosystem, package)
                 if pair in selected_pairs or not closing_versions:
                     continue
-                chosen_text = None
+                chosen_parsed, chosen_text = closing_versions[0]
                 chosen_key = None
-                if slot_count < slots:
-                    chosen_parsed, chosen_text = closing_versions[0]
-                    if ecosystem != "plain":
-                        chosen_key = (ecosystem, package, chosen_parsed)
-                elif ecosystem != "plain":
-                    for released_parsed, released_text in closing_versions:
-                        key = (ecosystem, package, released_parsed)
-                        if key in slot_keys:
-                            chosen_text = released_text
-                            chosen_key = key
-                            break
-                if chosen_text is None:
-                    continue
+                if ecosystem != "plain":
+                    chosen_key = (ecosystem, package, chosen_parsed)
                 selected_pairs.add(pair)
                 if ecosystem == "plain":
                     slot_count += 1
@@ -120,7 +128,70 @@ class PlanCandidateIndex:
                         "version": chosen_text,
                     }
                 )
+            if slot_count >= slots:
+                break
+        if slot_count >= slots:
+            self._append_remaining_upgrades(
+                day,
+                slots,
+                frozen_deployments,
+                selected_pairs,
+                slot_keys,
+                upgrades,
+            )
         return upgrades
+
+    def _append_remaining_upgrades(
+        self,
+        day: int,
+        slots: int,
+        frozen_deployments: set[str] | None,
+        selected_pairs: set[tuple[str, str, str]],
+        slot_keys: set[tuple[str, str, object]],
+        upgrades: list[dict],
+    ) -> None:
+        if not slot_keys:
+            return
+        non_plain = self._non_plain_for_mod(day % 7)
+        eco_packages = {(ecosystem, package) for ecosystem, package, _ in slot_keys}
+        extra: list[tuple[tuple, tuple, str]] = []
+        for eco_package in eco_packages:
+            for candidate in non_plain.get(eco_package, ()):
+                deployment_id, advisory_id, ecosystem, package, closing_versions = (
+                    candidate[:5]
+                )
+                if frozen_deployments and deployment_id in frozen_deployments:
+                    continue
+                pair = (deployment_id, ecosystem, package)
+                if pair in selected_pairs:
+                    continue
+                chosen_text = None
+                for released_parsed, released_text in closing_versions:
+                    if (ecosystem, package, released_parsed) in slot_keys:
+                        chosen_text = released_text
+                        break
+                if chosen_text is None:
+                    continue
+                base_weight = candidate[5]
+                fix_by = candidate[6]
+                level = base_weight * 5 if day > fix_by else base_weight
+                sort_key = (-level, deployment_id, advisory_id)
+                extra.append((sort_key, candidate, chosen_text))
+        extra.sort(key=lambda item: item[0])
+        for _, candidate, chosen_text in extra:
+            deployment_id, advisory_id, ecosystem, package = candidate[:4]
+            pair = (deployment_id, ecosystem, package)
+            if pair in selected_pairs:
+                continue
+            selected_pairs.add(pair)
+            upgrades.append(
+                {
+                    "deployment_id": deployment_id,
+                    "ecosystem": ecosystem,
+                    "package": package,
+                    "version": chosen_text,
+                }
+            )
 
 
 def build_release_index(

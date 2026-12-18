@@ -740,6 +740,152 @@ class SlotHashOrderingUnitTests(unittest.TestCase):
         )
 
 
+class PlanSelectionEquivalenceTests(unittest.TestCase):
+    def reference_select(self, candidates, day, slots, frozen):
+        if slots <= 0:
+            return []
+        buckets = {}
+        bit = 1 << (day % 7)
+        for candidate in candidates:
+            if candidate[7] & bit:
+                buckets.setdefault(candidate[5], []).append(candidate)
+        if not buckets:
+            return []
+        levels = set()
+        for base_weight in buckets:
+            levels.add(base_weight)
+            levels.add(base_weight * 5)
+        selected_pairs = set()
+        slot_keys = set()
+        slot_count = 0
+        upgrades = []
+        for weight in sorted(levels, reverse=True):
+            sources = []
+            direct = buckets.get(weight)
+            if direct is not None:
+                sources.append((direct, False))
+            if weight % 5 == 0:
+                overdue_base = buckets.get(weight // 5)
+                if overdue_base is not None:
+                    sources.append((overdue_base, True))
+            if not sources:
+                continue
+            pointers = [0] * len(sources)
+            while True:
+                best_index = None
+                best_candidate = None
+                for source_index, (source, must_be_overdue) in enumerate(sources):
+                    pointer = pointers[source_index]
+                    while pointer < len(source):
+                        candidate = source[pointer]
+                        if (day > candidate[6]) == must_be_overdue:
+                            break
+                        pointer += 1
+                    pointers[source_index] = pointer
+                    if pointer < len(source):
+                        candidate = source[pointer]
+                        if best_candidate is None or (
+                            candidate[0],
+                            candidate[1],
+                        ) < (best_candidate[0], best_candidate[1]):
+                            best_candidate = candidate
+                            best_index = source_index
+                if best_candidate is None:
+                    break
+                pointers[best_index] += 1
+                (
+                    deployment_id,
+                    advisory_id,
+                    ecosystem,
+                    package,
+                    closing_versions,
+                ) = best_candidate[:5]
+                if frozen and deployment_id in frozen:
+                    continue
+                pair = (deployment_id, ecosystem, package)
+                if pair in selected_pairs or not closing_versions:
+                    continue
+                chosen_text = None
+                chosen_key = None
+                if slot_count < slots:
+                    chosen_parsed, chosen_text = closing_versions[0]
+                    if ecosystem != "plain":
+                        chosen_key = (ecosystem, package, chosen_parsed)
+                elif ecosystem != "plain":
+                    for released_parsed, released_text in closing_versions:
+                        key = (ecosystem, package, released_parsed)
+                        if key in slot_keys:
+                            chosen_text = released_text
+                            chosen_key = key
+                            break
+                if chosen_text is None:
+                    continue
+                selected_pairs.add(pair)
+                if ecosystem == "plain":
+                    slot_count += 1
+                elif chosen_key not in slot_keys:
+                    slot_keys.add(chosen_key)
+                    slot_count += 1
+                upgrades.append(
+                    {
+                        "deployment_id": deployment_id,
+                        "ecosystem": ecosystem,
+                        "package": package,
+                        "version": chosen_text,
+                    }
+                )
+        return upgrades
+
+    def test_optimized_selection_matches_reference(self):
+        import random
+
+        rng = random.Random(20261218)
+        ecosystems = ["plain", "heron", "wren"]
+        version_cache = {}
+        for eco in ecosystems:
+            version_cache[eco] = [
+                (parse_version(eco, f"2.{i}.0"), f"2.{i}.0") for i in range(4)
+            ]
+        for _ in range(40):
+            candidates = []
+            seen = set()
+            for _ in range(rng.randint(1, 45)):
+                dep = f"d{rng.randint(0, 9)}"
+                adv = f"A{rng.randint(0, 12)}"
+                if (dep, adv) in seen:
+                    continue
+                seen.add((dep, adv))
+                eco = rng.choice(ecosystems)
+                pkg = f"p{rng.randint(0, 3)}"
+                closing = tuple(
+                    rng.sample(version_cache[eco], rng.randint(1, 3))
+                )
+                closing = tuple(sorted(closing, key=lambda item: item[0]))
+                weight = rng.choice([10, 20, 50, 100])
+                fix_by = rng.choice([0, 1, 2])
+                mask = 0
+                for d in range(7):
+                    if rng.random() < 0.6:
+                        mask |= 1 << d
+                if mask == 0:
+                    mask = 1
+                candidates.append(
+                    (dep, adv, eco, pkg, closing, weight, fix_by, mask)
+                )
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            index = PlanCandidateIndex(candidates)
+            for day in range(7):
+                for slots in (0, 1, 2, 4, 50):
+                    frozen = (
+                        {f"d{rng.randint(0, 9)}"} if rng.random() < 0.3 else set()
+                    )
+                    self.assertEqual(
+                        index.select(day, slots, frozen),
+                        self.reference_select(candidates, day, slots, frozen),
+                        (day, slots, frozen),
+                    )
+
+
 class MaxVolumePerfTest(unittest.TestCase):
     def test_54k_exposure_180_plan_import(self):
         with tempfile.TemporaryDirectory() as data_dir:
