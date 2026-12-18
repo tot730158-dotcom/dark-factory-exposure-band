@@ -961,6 +961,35 @@ class PlanPersistenceImportTests(W4Base):
         forge_context(plan_release_count=0)
         forge_context(plan_event_seq=0)
 
+    def test_180_plan_days_import_roundtrip(self):
+        self.reset(deployments=[
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS},
+        ])
+        self.assertEqual(self.release("p", "1.0.0", 0, "r1")[0], 201)
+        self.assertEqual(self.release("p", "2.0.0", 0, "r2")[0], 201)
+        self.assertEqual(self.scan("d1", [{"package": "p", "version": "1.0.0"}], 0, "s1")[0], 200)
+        self.assertEqual(self.advisory(
+            "A1", "p", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 75, 10, 0, "a1"
+        )[0], 201)
+        st, payload = self.plan(0, 1, "plan-0")
+        self.assertEqual(st, 201, payload)
+        self.assertEqual(json.loads(payload)["plan"]["upgrades"], [
+            {"deployment_id": "d1", "package": "p", "version": "2.0.0"}
+        ])
+        for day in range(1, 180):
+            st, payload = self.plan(day, 0, f"plan-{day}")
+            self.assertEqual(st, 201, payload)
+        doc = self.export()
+        self.assertEqual(len(doc["state"]["plans"]), 180)
+        self.assertEqual(doc["state"]["highest_day"], 179)
+        fresh = self.start_server()
+        started = time.perf_counter()
+        st, payload = api_call(fresh.port, "POST", "/_test/import", body=doc)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(st, 204, payload)
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(self.export(fresh), doc)
+
     def test_forged_plans_imports_rejected_atomically(self):
         self.build_populated()
         doc = self.export()
