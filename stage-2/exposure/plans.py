@@ -25,7 +25,12 @@ class PlanCandidateIndex:
             self._mod_buckets[day_mod] = buckets
         return buckets
 
-    def select(self, day: int, slots: int) -> list[dict]:
+    def select(
+        self,
+        day: int,
+        slots: int,
+        frozen_deployments: set[str] | None = None,
+    ) -> list[dict]:
         if slots <= 0:
             return []
         buckets = self._buckets_for_mod(day % 7)
@@ -81,6 +86,8 @@ class PlanCandidateIndex:
                     package,
                     closing_versions,
                 ) = best_candidate[:5]
+                if frozen_deployments and deployment_id in frozen_deployments:
+                    continue
                 pair = (deployment_id, ecosystem, package)
                 if pair in selected_pairs or not closing_versions:
                     continue
@@ -231,8 +238,25 @@ def build_candidate_index(
     return candidates
 
 
-def select_from_candidates(candidates: list[tuple], day: int, slots: int) -> list[dict]:
-    return PlanCandidateIndex(candidates).select(day, slots)
+def frozen_deployments_for_day(
+    freezes: list[dict] | None, day: int
+) -> set[str]:
+    if not freezes:
+        return set()
+    return {
+        freeze["deployment_id"]
+        for freeze in freezes
+        if freeze["from"] <= day <= freeze["until"]
+    }
+
+
+def select_from_candidates(
+    candidates: list[tuple],
+    day: int,
+    slots: int,
+    frozen_deployments: set[str] | None = None,
+) -> list[dict]:
+    return PlanCandidateIndex(candidates).select(day, slots, frozen_deployments)
 
 
 def compute_plan_upgrades(
@@ -244,13 +268,15 @@ def compute_plan_upgrades(
     releases: list[dict],
     exploited_ids: set[str],
     yanks: list[dict] | None = None,
+    freezes: list[dict] | None = None,
 ) -> list[dict]:
     if slots <= 0:
         return []
+    frozen = frozen_deployments_for_day(freezes, day)
     ordered = sorted(
         exposures, key=lambda item: (item["deployment_id"], item["advisory_id"])
     )
     candidates = build_candidate_index(
         ordered, deployment_values, advisories, releases, exploited_ids, yanks
     )
-    return PlanCandidateIndex(candidates).select(day, slots)
+    return PlanCandidateIndex(candidates).select(day, slots, frozen)

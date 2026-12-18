@@ -14,7 +14,7 @@ from .auth import (
 )
 from .errors import ApiError, conflict, not_found, validation_error
 from .jsonio import json_bytes, parse_json_object
-from .plans import PlanCandidateIndex, build_candidate_index
+from .plans import PlanCandidateIndex, build_candidate_index, frozen_deployments_for_day
 from .state import StateStore
 from .validation import (
     fix_by_offset,
@@ -22,6 +22,7 @@ from .validation import (
     validate_change_body,
     validate_day,
     validate_exploited_body,
+    validate_freeze_body,
     validate_id,
     validate_plan_body,
     validate_release_body,
@@ -122,6 +123,7 @@ def _store_refusal(
             "plan_change_count": 0,
             "plan_exploited_advisories": [],
             "request_yank_count": len(store.state["yanks"]),
+            "request_freeze_count": len(store.state["freezes"]),
         },
     )
     store.commit(tx)
@@ -164,6 +166,7 @@ def _run_idempotent(
             request_highest_day,
         )
     request_yank_count = len(state["yanks"])
+    request_freeze_count = len(state["freezes"])
     tx = store.begin()
     try:
         status, response = state_action(caller, parsed, context, tx)
@@ -197,6 +200,7 @@ def _run_idempotent(
         "plan_change_count": 0,
         "plan_exploited_advisories": [],
         "request_yank_count": request_yank_count,
+        "request_freeze_count": request_freeze_count,
     }
     if path == "/plans" and status == 201:
         record["plan_event_seq"] = _next_event_seq(state) - 1
@@ -410,6 +414,38 @@ def _handle_yanks(store: StateStore, headers: Any, path: str, body_bytes: bytes)
         body_bytes,
         allowed=("feed",),
         validate_body=validate_yank_body,
+        state_action=state_action,
+    )
+
+
+def _handle_freezes(store: StateStore, headers: Any, path: str, body_bytes: bytes):
+    state = store.state
+
+    def state_action(caller, parsed, context, tx):
+        deployment_id = parsed["deployment_id"]
+        deployment = state["deployments"].get(deployment_id)
+        if deployment is None or (
+            caller.kind == "team" and deployment["team_id"] != caller.team_id
+        ):
+            raise not_found("deployment not found")
+        day = parsed["day"]
+        record = {
+            "deployment_id": deployment_id,
+            "from": parsed["from"],
+            "until": parsed["until"],
+            "day": day,
+        }
+        tx.append(["freezes"], dict(record))
+        tx.accept_day(day, 201)
+        return 201, {"freeze": dict(record)}
+
+    return _run_idempotent(
+        store,
+        headers,
+        path,
+        body_bytes,
+        allowed=("team", "ops"),
+        validate_body=validate_freeze_body,
         state_action=state_action,
     )
 
@@ -783,7 +819,8 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
         return PlanCandidateIndex(candidates)
 
     index = store.get_plan_candidates(build_index)
-    return index.select(day, slots)
+    frozen = frozen_deployments_for_day(state["freezes"], day)
+    return index.select(day, slots, frozen)
 
 def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state
@@ -876,6 +913,8 @@ def dispatch(
         return _handle_advisories(store, headers, path, body_bytes)
     if method == "POST" and path == "/yanks":
         return _handle_yanks(store, headers, path, body_bytes)
+    if method == "POST" and path == "/freezes":
+        return _handle_freezes(store, headers, path, body_bytes)
 
     match = _ADVISORY_EXPLOITED_PATH.fullmatch(path)
     if method == "POST" and match is not None:

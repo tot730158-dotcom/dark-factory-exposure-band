@@ -22,6 +22,7 @@ from .validation import (
     validate_criticality,
     validate_day,
     validate_exploited_body,
+    validate_freeze_body,
     validate_id,
     validate_int_range,
     validate_package,
@@ -43,8 +44,8 @@ from .versions import (
 )
 
 FORMAT = "exposure-stage2-export"
-VERSION = 2
-SCHEMA = "exposure-stage2-state-v2"
+VERSION = 3
+SCHEMA = "exposure-stage2-state-v3"
 
 STATE_KEYS = (
     "highest_day",
@@ -56,6 +57,7 @@ STATE_KEYS = (
     "used_tokens",
     "releases",
     "yanks",
+    "freezes",
     "advisories",
     "scans",
     "changes",
@@ -116,6 +118,7 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "plan_change_count",
     "plan_exploited_advisories",
     "request_yank_count",
+    "request_freeze_count",
 )
 
 
@@ -134,14 +137,22 @@ def _find_release(catalog: dict, ecosystem: str, package: str, version: str):
 
 
 def _yank_day_bounds(yanks: list[dict], day: int) -> tuple[int, int]:
+    return _record_day_bounds(yanks, day)
+
+
+def _record_day_bounds(records: list[dict], day: int) -> tuple[int, int]:
     before = 0
     through = 0
-    for yank in yanks:
-        if yank["day"] < day:
+    for record in records:
+        if record["day"] < day:
             before += 1
-        if yank["day"] <= day:
+        if record["day"] <= day:
             through += 1
     return before, through
+
+
+def _freeze_day_bounds(freezes: list[dict], day: int) -> tuple[int, int]:
+    return _record_day_bounds(freezes, day)
 
 
 def _check_record_request_day(
@@ -178,6 +189,7 @@ def empty_state() -> dict:
         "used_tokens": [],
         "releases": [],
         "yanks": [],
+        "freezes": [],
         "advisories": {},
         "scans": [],
         "changes": [],
@@ -283,6 +295,7 @@ def validate_reset_body(body: Any) -> dict:
         "used_tokens": sorted(seen_tokens),
         "releases": [],
         "yanks": [],
+        "freezes": [],
         "advisories": {},
         "scans": [],
         "changes": [],
@@ -374,6 +387,42 @@ def _validate_yanks(
             }
         )
     return yanks
+
+
+def _validate_freezes(
+    raw: Any, deployments: dict[str, dict], highest_day: int
+) -> list[dict]:
+    if type(raw) is not list:
+        raise validation_error("state.freezes must be a list")
+    freezes = []
+    last_day = -1
+    for index, item in enumerate(raw):
+        field = f"state.freezes[{index}]"
+        require_object(item, ("deployment_id", "from", "until", "day"), field=field)
+        deployment_id = validate_id(item["deployment_id"], f"{field}.deployment_id")
+        if deployment_id not in deployments:
+            raise validation_error(f"{field}.deployment_id references unknown deployment")
+        day = validate_day(item["day"], f"{field}.day")
+        if day > highest_day:
+            raise validation_error(f"{field}.day exceeds highest_day")
+        if day < last_day:
+            raise validation_error("state.freezes days must be nondecreasing")
+        last_day = day
+        from_day = validate_day(item["from"], f"{field}.from")
+        until_day = validate_day(item["until"], f"{field}.until")
+        if from_day < day:
+            raise validation_error(f"{field}.from precedes its request day")
+        if until_day < from_day:
+            raise validation_error(f"{field}.until precedes from")
+        freezes.append(
+            {
+                "deployment_id": deployment_id,
+                "from": from_day,
+                "until": until_day,
+                "day": day,
+            }
+        )
+    return freezes
 
 
 def _validate_advisories(raw: Any, highest_day: int) -> dict[str, dict]:
@@ -974,13 +1023,14 @@ def _validate_plans(
 
 def _validate_plan_policies(
     plans: dict[str, dict],
-    contexts: dict[str, tuple[int, int, int, int, tuple[str, ...]]],
+    contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]],
     deployments: dict[str, dict],
     releases: list[dict],
     advisories: dict[str, dict],
     scans: list[dict],
     changes: list[dict],
     yanks: list[dict],
+    freezes: list[dict],
 ) -> None:
     max_event_seq = len(scans) + len(advisories)
     first_change_by_dep: dict[str, dict] = {}
@@ -998,6 +1048,7 @@ def _validate_plan_policies(
             release_count,
             change_count,
             yank_count,
+            freeze_count,
             exploited_context,
         ) = context
         if event_seq > max_event_seq:
@@ -1008,6 +1059,8 @@ def _validate_plan_policies(
             raise validation_error(f"plan {key} change context exceeds change history")
         if yank_count > len(yanks):
             raise validation_error(f"plan {key} yank context exceeds yank history")
+        if freeze_count > len(freezes):
+            raise validation_error(f"plan {key} freeze context exceeds freeze history")
         day = plan["day"]
         events_before = sum(
             1 for scan in scans if scan["day"] < day
@@ -1041,6 +1094,22 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} yank context conflicts with yank day ordering"
             )
+        freezes_before = sum(1 for freeze in freezes if freeze["day"] < day)
+        freezes_through = sum(1 for freeze in freezes if freeze["day"] <= day)
+        if not (freezes_before <= freeze_count <= freezes_through):
+            raise validation_error(
+                f"plan {key} freeze context conflicts with freeze day ordering"
+            )
+        frozen_at_acceptance = {
+            freeze["deployment_id"]
+            for freeze in freezes[:freeze_count]
+            if freeze["from"] <= day <= freeze["until"]
+        }
+        for upgrade in plan["upgrades"]:
+            if upgrade["deployment_id"] in frozen_at_acceptance:
+                raise validation_error(
+                    f"plan {key} upgrades a deployment frozen on the plan day"
+                )
         required_exploited = {
             advisory_id
             for advisory_id, advisory in advisories.items()
@@ -1112,7 +1181,7 @@ def _validate_plan_policies(
             )
             index = PlanCandidateIndex(candidates)
             candidate_index_cache[cache_key] = index
-        expected = index.select(day, plan["slots"])
+        expected = index.select(day, plan["slots"], frozen_at_acceptance)
         if plan["upgrades"] != expected:
             raise validation_error(
                 f"plan {key} upgrades do not match deterministic policy and rule 4"
@@ -1361,6 +1430,8 @@ def _validate_idempotency_record(
     highest_day: int,
     yanks: list[dict],
     yank_day_cache: dict,
+    freezes: list[dict],
+    freeze_day_cache: dict,
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(record, _IDEMPOTENCY_RECORD_KEYS, field=field)
@@ -1406,6 +1477,20 @@ def _validate_idempotency_record(
         raise validation_error(
             f"{field}.request_yank_count conflicts with yank day ordering"
         )
+    request_freeze_count = validate_day(
+        record["request_freeze_count"], f"{field}.request_freeze_count"
+    )
+    if request_freeze_count > len(freezes):
+        raise validation_error(f"{field}.request_freeze_count exceeds freeze history")
+    freeze_bounds = freeze_day_cache.get(request_highest_day)
+    if freeze_bounds is None:
+        freeze_bounds = _freeze_day_bounds(freezes, request_highest_day)
+        freeze_day_cache[request_highest_day] = freeze_bounds
+    freezes_before, freezes_through = freeze_bounds
+    if not (freezes_before <= request_freeze_count <= freezes_through):
+        raise validation_error(
+            f"{field}.request_freeze_count conflicts with freeze day ordering"
+        )
     if path != "/plans" and (
         plan_event_seq or plan_release_count or plan_change_count or plan_exploited
     ):
@@ -1414,6 +1499,91 @@ def _validate_idempotency_record(
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
     change_match = _CHANGE_PATH_RE.fullmatch(path)
+
+    if path == "/freezes":
+        if caller_key not in ("ops",) and not caller_key.startswith("team:"):
+            raise validation_error(f"{field}.path /freezes is only reachable by ops or team")
+        parsed = validate_freeze_body(request_body)
+        if status not in (201, 404, 409):
+            raise validation_error(f"{field}.status is invalid for /freezes")
+        if unreleased_pairs:
+            raise validation_error(f"{field}.unreleased_pairs must be empty for /freezes")
+        if status == 201:
+            require_object(response_body, ("freeze",), field=f"{field}.response_body")
+            freeze_obj = response_body["freeze"]
+            require_object(
+                freeze_obj,
+                ("deployment_id", "from", "until", "day"),
+                field=f"{field}.response_body.freeze",
+            )
+            dep = validate_id(
+                freeze_obj["deployment_id"],
+                f"{field}.response_body.freeze.deployment_id",
+            )
+            from_day = validate_day(
+                freeze_obj["from"], f"{field}.response_body.freeze.from"
+            )
+            until_day = validate_day(
+                freeze_obj["until"], f"{field}.response_body.freeze.until"
+            )
+            fday = validate_day(
+                freeze_obj["day"], f"{field}.response_body.freeze.day"
+            )
+            if (
+                dep != parsed["deployment_id"]
+                or from_day != parsed["from"]
+                or until_day != parsed["until"]
+                or fday != parsed["day"]
+            ):
+                raise validation_error(f"{field} freeze response does not match request")
+            if dep not in deployments:
+                raise validation_error(f"{field} freeze success record has unknown deployment")
+            if caller_key.startswith("team:"):
+                team_id = caller_key[len("team:"):]
+                if deployments[dep]["team_id"] != team_id:
+                    raise validation_error(
+                        f"{field} team freeze success targets another team's deployment"
+                    )
+            if request_freeze_count >= len(freezes):
+                raise validation_error(
+                    f"{field} freeze success record has no matching freeze"
+                )
+            stored = freezes[request_freeze_count]
+            if stored != {
+                "deployment_id": dep,
+                "from": from_day,
+                "until": until_day,
+                "day": fday,
+            }:
+                raise validation_error(f"{field} freeze response does not match stored freeze")
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        elif status == 404:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "not_found":
+                raise validation_error(f"{field} 404 response code must be not_found")
+            dep = parsed["deployment_id"]
+            if caller_key == "ops":
+                if dep in deployments:
+                    raise validation_error(
+                        f"{field} 404 /freezes record targets an existing deployment"
+                    )
+            else:
+                team_id = caller_key[len("team:"):]
+                if dep in deployments and deployments[dep]["team_id"] == team_id:
+                    raise validation_error(
+                        f"{field} 404 /freezes record targets the team's own deployment"
+                    )
+            _check_record_request_day(parsed["day"], request_highest_day, False, field)
+        else:
+            code = _validate_error_response(response_body, f"{field}.response_body")
+            if code != "stale_time":
+                raise validation_error(f"{field} 409 response code is invalid for /freezes")
+            if not (parsed["day"] < highest_day):
+                raise validation_error(
+                    f"{field} stale_time refusal day is not below highest_day"
+                )
+            _check_record_request_day(parsed["day"], request_highest_day, True, field)
+        return
 
     if path == "/yanks":
         if caller_key != "feed":
@@ -1903,6 +2073,7 @@ def _validate_idempotency(
     used_tokens: set[str],
     highest_day: int,
     yanks: list[dict],
+    freezes: list[dict],
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
@@ -1910,12 +2081,14 @@ def _validate_idempotency(
     token_success_list = []
     release_success_list = []
     yank_success_entries = []
+    freeze_success_entries = []
     advisory_success_list = []
     exploited_success_list = []
     scan_success_list = []
     change_success_groups: dict[tuple, list[int]] = {}
     plan_success_days = []
     yank_day_cache: dict[int, tuple[int, int]] = {}
+    freeze_day_cache: dict[int, tuple[int, int]] = {}
 
     for caller_key, scope in raw.items():
         if type(caller_key) is not str:
@@ -1950,6 +2123,8 @@ def _validate_idempotency(
                 highest_day,
                 yanks,
                 yank_day_cache,
+                freezes,
+                freeze_day_cache,
             )
             new_scope[key] = record
             path = record["path"]
@@ -1982,6 +2157,19 @@ def _validate_idempotency(
                             yank_obj["package"],
                             yank_obj["version"],
                             yank_obj["day"],
+                        ),
+                    )
+                )
+            elif path == "/freezes" and status == 201:
+                freeze_obj = record["response_body"]["freeze"]
+                freeze_success_entries.append(
+                    (
+                        record["request_freeze_count"],
+                        (
+                            freeze_obj["deployment_id"],
+                            freeze_obj["from"],
+                            freeze_obj["until"],
+                            freeze_obj["day"],
                         ),
                     )
                 )
@@ -2057,6 +2245,25 @@ def _validate_idempotency(
             raise validation_error("yanks and idempotency success records disagree")
     if seen_yank_indices != set(range(len(yanks))):
         raise validation_error("yanks and idempotency success records disagree")
+    if len(freeze_success_entries) != len(freezes):
+        raise validation_error("freezes and idempotency success records disagree")
+    seen_freeze_indices = set()
+    for freeze_index, signature in freeze_success_entries:
+        if freeze_index in seen_freeze_indices:
+            raise validation_error("duplicate freeze success records")
+        seen_freeze_indices.add(freeze_index)
+        if freeze_index >= len(freezes):
+            raise validation_error("freeze success record index exceeds freeze history")
+        stored_freeze = freezes[freeze_index]
+        if signature != (
+            stored_freeze["deployment_id"],
+            stored_freeze["from"],
+            stored_freeze["until"],
+            stored_freeze["day"],
+        ):
+            raise validation_error("freezes and idempotency success records disagree")
+    if seen_freeze_indices != set(range(len(freezes))):
+        raise validation_error("freezes and idempotency success records disagree")
     advisory_success = set(advisory_success_list)
     if len(advisory_success) != len(advisory_success_list):
         raise validation_error("duplicate advisory success records")
@@ -2181,6 +2388,7 @@ def validate_state(state: Any) -> dict:
     deployments = _validate_deployments(
         state["deployments"], teams, release_catalog, highest_day
     )
+    freezes = _validate_freezes(state["freezes"], deployments, highest_day)
     scans = _validate_scans(state["scans"], deployments, release_catalog, highest_day)
     changes = _validate_changes(state["changes"], deployments, highest_day)
 
@@ -2189,7 +2397,16 @@ def validate_state(state: Any) -> dict:
             raise validation_error("uninitialized state must have highest_day 0")
         if type(state["plans"]) is not dict or state["plans"] != {}:
             raise validation_error("uninitialized state must have empty plans")
-        if teams or deployments or releases or yanks or advisories or scans or changes:
+        if (
+            teams
+            or deployments
+            or releases
+            or yanks
+            or freezes
+            or advisories
+            or scans
+            or changes
+        ):
             raise validation_error("uninitialized state must not contain teams or records")
         if type(state["used_tokens"]) is not list or state["used_tokens"] != []:
             raise validation_error("uninitialized state must have empty used_tokens")
@@ -2223,6 +2440,8 @@ def validate_state(state: Any) -> dict:
         max_recorded_day = max(max_recorded_day, release["day"])
     for yank in yanks:
         max_recorded_day = max(max_recorded_day, yank["day"])
+    for freeze in freezes:
+        max_recorded_day = max(max_recorded_day, freeze["day"])
     for advisory in advisories.values():
         max_recorded_day = max(max_recorded_day, advisory["published_day"])
         if advisory["exploited_day"] is not None:
@@ -2252,8 +2471,9 @@ def validate_state(state: Any) -> dict:
         used_set,
         highest_day,
         yanks,
+        freezes,
     )
-    plan_contexts: dict[str, tuple[int, int, int, int, tuple[str, ...]]] = {}
+    plan_contexts: dict[str, tuple[int, int, int, int, int, tuple[str, ...]]] = {}
     for scope in idempotency.values():
         for record in scope.values():
             if record["path"] == "/plans" and record["status"] == 201:
@@ -2263,6 +2483,7 @@ def validate_state(state: Any) -> dict:
                     record["plan_release_count"],
                     record["plan_change_count"],
                     record["request_yank_count"],
+                    record["request_freeze_count"],
                     tuple(record["plan_exploited_advisories"]),
                 )
     _validate_plan_policies(
@@ -2274,10 +2495,12 @@ def validate_state(state: Any) -> dict:
         scans,
         changes,
         yanks,
+        freezes,
     )
 
     state["releases"] = releases
     state["yanks"] = yanks
+    state["freezes"] = freezes
     state["advisories"] = advisories
     state["deployments"] = deployments
     state["scans"] = scans
@@ -2583,6 +2806,7 @@ class StateStore:
                 "advisories",
                 "releases",
                 "yanks",
+                "freezes",
             ):
                 self._plan_candidates_cache = None
 

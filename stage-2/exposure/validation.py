@@ -265,3 +265,21 @@ def validate_plan_body(body: Any) -> dict:
     day = validate_day(body["day"], "day")
     slots = validate_int_range(body["slots"], 0, 1000, "slots")
     return {"day": day, "slots": slots}
+
+
+def validate_freeze_body(body: Any) -> dict:
+    require_object(body, ("deployment_id", "from", "until", "day"))
+    deployment_id = validate_id(body["deployment_id"], "deployment_id")
+    day = validate_day(body["day"], "day")
+    from_day = validate_day(body["from"], "from")
+    until_day = validate_day(body["until"], "until")
+    if from_day < day:
+        raise validation_error("from must be at least day")
+    if until_day < from_day:
+        raise validation_error("until must be at least from")
+    return {
+        "deployment_id": deployment_id,
+        "from": from_day,
+        "until": until_day,
+        "day": day,
+    }
