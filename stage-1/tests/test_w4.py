@@ -812,6 +812,49 @@ class PlanPersistenceImportTests(W4Base):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(payload), summary)
 
+    def test_forged_plan_rule4_partial_empty_and_reversed_order(self):
+        self.reset(deployments=[
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS},
+        ])
+        for pkg in ["p1", "p2", "p3"]:
+            self.assertEqual(self.release(pkg, "1.0.0", 0, f"r-{pkg}-1")[0], 201)
+            self.assertEqual(self.release(pkg, "2.0.0", 0, f"r-{pkg}-2")[0], 201)
+        self.assertEqual(self.scan("d1", [
+            {"package": "p1", "version": "1.0.0"},
+            {"package": "p2", "version": "1.0.0"},
+            {"package": "p3", "version": "1.0.0"},
+        ], 0, "s1")[0], 200)
+        for adv_id, pkg, sev, key in [("A1", "p1", 50, "a1"), ("A2", "p2", 40, "a2"),
+                                       ("A3", "p3", 30, "a3")]:
+            self.assertEqual(self.advisory(
+                adv_id, pkg, [{"introduced": "1.0.0", "fixed": "2.0.0"}], sev, 10, 0, key
+            )[0], 201)
+        st, payload = self.plan(5, 5, "plan-rule4")
+        self.assertEqual(st, 201, payload)
+        expected_upgrades = json.loads(payload)["plan"]["upgrades"]
+        self.assertEqual([u["package"] for u in expected_upgrades], ["p1", "p2", "p3"])
+        doc = self.export()
+        target = self.start_server()
+        st, payload = api_call(target.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(st, 204, payload)
+        baseline = self.export_raw(target)
+
+        def forge_upgrades(new_upgrades):
+            state = copy.deepcopy(doc["state"])
+            state["plans"]["5"]["upgrades"] = copy.deepcopy(new_upgrades)
+            state["idempotency"]["ops"]["plan-rule4"]["response_body"]["plan"]["upgrades"] = (
+                copy.deepcopy(new_upgrades)
+            )
+            st, payload = api_call(target.port, "POST", "/_test/import",
+                                   body=recompute_checksum(state))
+            self.assert_422(st, payload)
+            self.assertEqual(self.export_raw(target), baseline)
+
+        forge_upgrades([])
+        forge_upgrades(expected_upgrades[:1])
+        forge_upgrades(expected_upgrades[:2])
+        forge_upgrades(list(reversed(expected_upgrades)))
+
     def test_forged_plans_imports_rejected_atomically(self):
         self.build_populated()
         doc = self.export()
@@ -834,6 +877,9 @@ class PlanPersistenceImportTests(W4Base):
         forge(lambda s: s["plans"]["1"].__setitem__("extra", 1))
         forge(lambda s: s["plans"]["1"].__setitem__("day", 5))
         forge(lambda s: s["plans"].__setitem__("01", s["plans"].pop("1")))
+        forge(lambda s: s["plans"].__setitem__("\u2075", s["plans"].pop("1")))
+        forge(lambda s: s["plans"].__setitem__("\u00b2", s["plans"].pop("1")))
+        forge(lambda s: s["plans"].__setitem__("\u0661", s["plans"].pop("1")))
         forge(lambda s: s["plans"]["1"].__setitem__("slots", 1001))
         forge(lambda s: s["plans"]["1"].__setitem__("slots", 0))
         forge(lambda s: s["plans"]["2"].__setitem__(

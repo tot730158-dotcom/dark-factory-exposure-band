@@ -12,6 +12,7 @@ from typing import Any
 
 from .errors import validation_error
 from .jsonio import StrictJsonError, parse_strict_json
+from .plans import compute_plan_upgrades
 from .validation import (
     fix_by_offset,
     is_int,
@@ -95,6 +96,9 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "response_body",
     "request_highest_day",
     "unreleased_pairs",
+    "plan_event_seq",
+    "plan_release_count",
+    "plan_change_count",
 )
 
 
@@ -521,6 +525,7 @@ def _simulate_open_exposures(
     deployments: dict[str, dict],
     advisories: dict[str, dict],
     scans: list[dict],
+    max_event_seq: int | None = None,
 ) -> dict[str, dict]:
     version_cache: dict[str, tuple[int, int, int]] = {}
 
@@ -547,8 +552,12 @@ def _simulate_open_exposures(
 
     events = []
     for scan in scans:
+        if max_event_seq is not None and scan["event_seq"] > max_event_seq:
+            continue
         events.append((scan["event_seq"], 0, "scan", scan))
     for advisory_id, advisory in advisories.items():
+        if max_event_seq is not None and advisory["event_seq"] > max_event_seq:
+            continue
         events.append((advisory["event_seq"], 1, "advisory", advisory_id))
     events.sort(key=lambda item: item[0])
 
@@ -757,9 +766,7 @@ def _validate_plans(
         return result
 
     for key, item in raw.items():
-        if type(key) is not str or not key.isdigit():
-            raise validation_error("state.plans keys must be canonical non-negative day strings")
-        if len(key) > 1 and key.startswith("0"):
+        if type(key) is not str or re.fullmatch(r"0|[1-9][0-9]*", key) is None:
             raise validation_error("state.plans keys must be canonical non-negative day strings")
         key_day = int(key)
         field = f"state.plans[{key}]"
@@ -816,6 +823,68 @@ def _validate_plans(
             )
         plans[key] = {"day": day, "slots": slots, "upgrades": upgrades}
     return plans
+
+
+def _validate_plan_policies(
+    plans: dict[str, dict],
+    contexts: dict[str, tuple[int, int, int]],
+    deployments: dict[str, dict],
+    releases: list[dict],
+    advisories: dict[str, dict],
+    scans: list[dict],
+    changes: list[dict],
+) -> None:
+    max_event_seq = len(scans) + len(advisories)
+    first_change_by_dep: dict[str, dict] = {}
+    for change in changes:
+        first_change_by_dep.setdefault(change["deployment_id"], change)
+
+    for key, plan in plans.items():
+        context = contexts.get(key)
+        if context is None:
+            raise validation_error(f"plan {key} has no success idempotency record")
+        event_seq, release_count, change_count = context
+        if event_seq > max_event_seq:
+            raise validation_error(f"plan {key} event_seq context exceeds event history")
+        if release_count > len(releases):
+            raise validation_error(f"plan {key} release context exceeds release history")
+        if change_count > len(changes):
+            raise validation_error(f"plan {key} change context exceeds change history")
+        day = plan["day"]
+        releases_available = releases[:release_count]
+        changes_available = changes[:change_count]
+        changes_by_dep: dict[str, list[dict]] = {}
+        for change in changes_available:
+            changes_by_dep.setdefault(change["deployment_id"], []).append(change)
+        deployment_values: dict[str, tuple[int, list[int]]] = {}
+        for deployment_id, deployment in deployments.items():
+            first_change = first_change_by_dep.get(deployment_id)
+            if first_change is not None:
+                criticality = first_change["previous_criticality"]
+                windows = list(first_change["previous_windows"])
+            else:
+                criticality = deployment["criticality"]
+                windows = list(deployment["windows"])
+            for change in changes_by_dep.get(deployment_id, []):
+                if change["day"] <= day:
+                    criticality = change["criticality"]
+                    windows = list(change["windows"])
+            deployment_values[deployment_id] = (criticality, windows)
+        exposures_at_plan = _simulate_open_exposures(
+            deployments, advisories, scans, max_event_seq=event_seq
+        )
+        expected = compute_plan_upgrades(
+            day,
+            plan["slots"],
+            list(exposures_at_plan.values()),
+            deployment_values,
+            advisories,
+            releases_available,
+        )
+        if plan["upgrades"] != expected:
+            raise validation_error(
+                f"plan {key} upgrades do not match deterministic policy and rule 4"
+            )
 
 
 def _validate_token_changes(
@@ -1080,6 +1149,15 @@ def _validate_idempotency_record(
     unreleased_pairs = record["unreleased_pairs"]
     if type(unreleased_pairs) is not list:
         raise validation_error(f"{field}.unreleased_pairs must be a list")
+    plan_event_seq = validate_day(record["plan_event_seq"], f"{field}.plan_event_seq")
+    plan_release_count = validate_day(
+        record["plan_release_count"], f"{field}.plan_release_count"
+    )
+    plan_change_count = validate_day(
+        record["plan_change_count"], f"{field}.plan_change_count"
+    )
+    if path != "/plans" and (plan_event_seq or plan_release_count or plan_change_count):
+        raise validation_error(f"{field} plan context fields must be zero for this path")
 
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
     scan_match = _SCAN_PATH_RE.fullmatch(path)
@@ -1364,6 +1442,8 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} plan request slots do not match stored plan")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
+            if plan_event_seq or plan_release_count or plan_change_count:
+                raise validation_error(f"{field} plan refusal context fields must be zero")
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_planned"):
                 raise validation_error(f"{field} 409 response code is invalid for /plans")
@@ -1689,6 +1769,19 @@ def validate_state(state: Any) -> dict:
         used_set,
         highest_day,
     )
+    plan_contexts: dict[str, tuple[int, int, int]] = {}
+    for scope in idempotency.values():
+        for record in scope.values():
+            if record["path"] == "/plans" and record["status"] == 201:
+                plan_day_key = str(record["request_body"]["day"])
+                plan_contexts[plan_day_key] = (
+                    record["plan_event_seq"],
+                    record["plan_release_count"],
+                    record["plan_change_count"],
+                )
+    _validate_plan_policies(
+        plans, plan_contexts, deployments, releases, advisories, scans, changes
+    )
 
     state["releases"] = releases
     state["advisories"] = advisories
@@ -1809,6 +1902,8 @@ class StateStore:
         self.generation = ""
         self.seq = 0
         self._exposure_keys_cache: list[str] | None = None
+        self._plan_candidates_cache = None
+        self._summary_cache: bytes | None = None
         os.makedirs(data_dir, exist_ok=True)
         self._load()
         self._ensure_journal()
@@ -1981,12 +2076,20 @@ class StateStore:
         }
         self._append_journal_entry(entry)
         self.seq += 1
-        if any(
-            op.get("path") and op["path"][0] == "exposures"
-            for op in tx.ops
-            if isinstance(op, dict)
-        ):
-            self._exposure_keys_cache = None
+        self._summary_cache = None
+        for op in tx.ops:
+            if not isinstance(op, dict) or not op.get("path"):
+                continue
+            collection = op["path"][0]
+            if collection == "exposures":
+                self._exposure_keys_cache = None
+            if collection in ("deployments", "exposures", "advisories", "releases"):
+                self._plan_candidates_cache = None
+
+    def get_plan_candidates(self, builder):
+        if self._plan_candidates_cache is None:
+            self._plan_candidates_cache = builder()
+        return self._plan_candidates_cache
 
     def sorted_exposure_keys(self) -> list[str]:
         if self._exposure_keys_cache is None:
@@ -2005,6 +2108,8 @@ class StateStore:
         self.generation = generation
         self.seq = 0
         self._exposure_keys_cache = None
+        self._plan_candidates_cache = None
+        self._summary_cache = None
 
     def reset(self, body: Any) -> None:
         new_state = validate_reset_body(body)

@@ -14,6 +14,7 @@ from .auth import (
 )
 from .errors import ApiError, conflict, not_found, validation_error
 from .jsonio import json_bytes, parse_json_object
+from .plans import PlanCandidateIndex, build_candidate_index
 from .state import StateStore
 from .validation import (
     fix_by_offset,
@@ -108,6 +109,9 @@ def _store_refusal(
             "response_body": response,
             "request_highest_day": request_highest_day,
             "unreleased_pairs": list(unreleased_pairs or []),
+            "plan_event_seq": 0,
+            "plan_release_count": 0,
+            "plan_change_count": 0,
         },
     )
     store.commit(tx)
@@ -170,17 +174,22 @@ def _run_idempotent(
                 extra.get("unreleased_pairs"),
             )
         raise
-    tx.set(
-        ["idempotency", caller.key, key],
-        {
-            "path": path,
-            "request_body": body,
-            "status": status,
-            "response_body": response,
-            "request_highest_day": request_highest_day,
-            "unreleased_pairs": [],
-        },
-    )
+    record = {
+        "path": path,
+        "request_body": body,
+        "status": status,
+        "response_body": response,
+        "request_highest_day": request_highest_day,
+        "unreleased_pairs": [],
+        "plan_event_seq": 0,
+        "plan_release_count": 0,
+        "plan_change_count": 0,
+    }
+    if path == "/plans" and status == 201:
+        record["plan_event_seq"] = _next_event_seq(state) - 1
+        record["plan_release_count"] = len(state["releases"])
+        record["plan_change_count"] = len(state["changes"])
+    tx.set(["idempotency", caller.key, key], record)
     store.commit(tx)
     return status, json_bytes(response)
 
@@ -598,6 +607,8 @@ def _handle_exposures(store: StateStore, headers: Any, query: str):
             ):
                 continue
         exposures.append(exposure)
+        if len(exposures) > limit:
+            break
     page = exposures[:limit]
     views = [
         _exposure_view(
@@ -618,95 +629,30 @@ def _plan_view(plan: dict) -> dict:
     }
 
 
-def _select_plan_upgrades(state: dict, day: int, slots: int) -> list[dict]:
+def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]:
     if slots <= 0:
         return []
-    release_versions: dict[str, list[tuple[tuple[int, int, int], str]]] = {}
-    for release in state["releases"]:
-        release_versions.setdefault(release["package"], []).append(
-            (version_tuple(release["version"]), release["version"])
-        )
-    for versions in release_versions.values():
-        versions.sort(key=lambda item: item[0])
+    state = store.state
 
-    advisory_ranges: dict[str, list[tuple]] = {}
-    for advisory_id, advisory in state["advisories"].items():
-        parsed_ranges = []
-        for rng in advisory["ranges"]:
-            intro = None if rng["introduced"] is None else version_tuple(rng["introduced"])
-            fixed = None if rng["fixed"] is None else version_tuple(rng["fixed"])
-            parsed_ranges.append((intro, fixed))
-        advisory_ranges[advisory_id] = parsed_ranges
-
-    deployments = state["deployments"]
-    advisories = state["advisories"]
-    day_mod = day % 7
-    closing_cache: dict[tuple[str, str], str | None] = {}
-    candidates = []
-    for exposure in state["exposures"].values():
-        deployment_id = exposure["deployment_id"]
-        advisory_id = exposure["advisory_id"]
-        deployment = deployments[deployment_id]
-        if day_mod not in deployment["windows"]:
-            continue
-        advisory = advisories[advisory_id]
-        running_version = exposure["version"]
-        cache_key = (advisory_id, running_version)
-        if cache_key in closing_cache:
-            closing_version = closing_cache[cache_key]
-        else:
-            ranges = advisory_ranges[advisory_id]
-            running_tuple = version_tuple(running_version)
-            closing_version = None
-            for released_tuple, released_text in release_versions.get(advisory["package"], []):
-                if released_tuple <= running_tuple:
-                    continue
-                inside = False
-                for intro, fixed in ranges:
-                    if (intro is None or released_tuple >= intro) and (
-                        fixed is None or released_tuple < fixed
-                    ):
-                        inside = True
-                        break
-                if not inside:
-                    closing_version = released_text
-                    break
-            closing_cache[cache_key] = closing_version
-        if closing_version is None:
-            continue
-        weight = deployment["criticality"] * advisory["severity"]
-        if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day:
-            weight *= 10
-        if day > exposure["fix_by"]:
-            weight *= 5
-        candidates.append(
-            (
-                -weight,
-                deployment_id,
-                advisory_id,
-                advisory["package"],
-                closing_version,
-            )
+    def build_index():
+        exposures = [
+            state["exposures"][key] for key in store.sorted_exposure_keys()
+        ]
+        deployment_values = {
+            deployment_id: (deployment["criticality"], deployment["windows"])
+            for deployment_id, deployment in state["deployments"].items()
+        }
+        candidates = build_candidate_index(
+            exposures,
+            deployment_values,
+            state["advisories"],
+            state["releases"],
+            exploit_cutoff=state["highest_day"],
         )
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    selected = set()
-    upgrades = []
-    for _, deployment_id, _, package, closing_version in candidates:
-        if len(upgrades) >= slots:
-            break
-        pair = (deployment_id, package)
-        if pair in selected:
-            continue
-        selected.add(pair)
-        upgrades.append(
-            {
-                "deployment_id": deployment_id,
-                "package": package,
-                "version": closing_version,
-            }
-        )
-    return upgrades
+        return PlanCandidateIndex(candidates)
 
+    index = store.get_plan_candidates(build_index)
+    return index.select(day, slots)
 
 def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes):
     state = store.state
@@ -716,7 +662,7 @@ def _handle_plans(store: StateStore, headers: Any, path: str, body_bytes: bytes)
         slots = parsed["slots"]
         if str(day) in state["plans"]:
             raise conflict("already_planned", "a plan already exists for this day")
-        upgrades = _select_plan_upgrades(state, day, slots)
+        upgrades = _select_plan_upgrades(store, day, slots)
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         tx.set(["plans", str(day)], plan)
         tx.accept_day(day, 201)
@@ -737,6 +683,8 @@ def _handle_summary(store: StateStore, headers: Any):
     state = store.state
     caller = authenticate(state, headers)
     require_may(caller, ("ops",))
+    if store._summary_cache is not None:
+        return 200, store._summary_cache
     day = state["highest_day"]
     exposures = state["exposures"]
     deployments = state["deployments"]
@@ -765,7 +713,9 @@ def _handle_summary(store: StateStore, headers: Any):
         "exploited_open": exploited_open,
         "risk": risk,
     }
-    return 200, json_bytes(response)
+    payload = json_bytes(response)
+    store._summary_cache = payload
+    return 200, payload
 
 
 def dispatch(
