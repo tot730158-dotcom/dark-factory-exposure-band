@@ -94,7 +94,7 @@ def build_candidate_index(
     deployment_values: dict[str, tuple[int, list[int]]],
     advisories: dict[str, dict],
     releases: list[dict],
-    exploit_cutoff: int | None = None,
+    exploited_ids: set[str],
 ) -> list[tuple]:
     release_versions: dict[str, list[tuple[tuple[int, int, int], str]]] = {}
     for release in releases:
@@ -147,11 +147,8 @@ def build_candidate_index(
             closing_cache[cache_key] = closing_version
         if closing_version is None:
             continue
-        exploited_day = advisory["exploited_day"]
         base_weight = criticality * advisory["severity"]
-        if exploited_day is not None and (
-            exploit_cutoff is None or exploited_day <= exploit_cutoff
-        ):
+        if advisory_id in exploited_ids:
             base_weight *= 10
         window_mask = 0
         for day_number in windows:
@@ -181,6 +178,7 @@ def compute_plan_upgrades(
     deployment_values: dict[str, tuple[int, list[int]]],
     advisories: dict[str, dict],
     releases: list[dict],
+    exploited_ids: set[str],
 ) -> list[dict]:
     if slots <= 0:
         return []
@@ -188,6 +186,6 @@ def compute_plan_upgrades(
         exposures, key=lambda item: (item["deployment_id"], item["advisory_id"])
     )
     candidates = build_candidate_index(
-        ordered, deployment_values, advisories, releases, exploit_cutoff=day
+        ordered, deployment_values, advisories, releases, exploited_ids
     )
     return PlanCandidateIndex(candidates).select(day, slots)

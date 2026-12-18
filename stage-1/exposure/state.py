@@ -99,6 +99,7 @@ _IDEMPOTENCY_RECORD_KEYS = (
     "plan_event_seq",
     "plan_release_count",
     "plan_change_count",
+    "plan_exploited_advisories",
 )
 
 
@@ -831,7 +832,7 @@ def _validate_plans(
 
 def _validate_plan_policies(
     plans: dict[str, dict],
-    contexts: dict[str, tuple[int, int, int]],
+    contexts: dict[str, tuple[int, int, int, tuple[str, ...]]],
     deployments: dict[str, dict],
     releases: list[dict],
     advisories: dict[str, dict],
@@ -847,7 +848,7 @@ def _validate_plan_policies(
         context = contexts.get(key)
         if context is None:
             raise validation_error(f"plan {key} has no success idempotency record")
-        event_seq, release_count, change_count = context
+        event_seq, release_count, change_count, exploited_context = context
         if event_seq > max_event_seq:
             raise validation_error(f"plan {key} event_seq context exceeds event history")
         if release_count > len(releases):
@@ -881,6 +882,23 @@ def _validate_plan_policies(
             raise validation_error(
                 f"plan {key} change context conflicts with change day ordering"
             )
+        required_exploited = {
+            advisory_id
+            for advisory_id, advisory in advisories.items()
+            if advisory["exploited_day"] is not None
+            and advisory["exploited_day"] < day
+        }
+        allowed_exploited = {
+            advisory_id
+            for advisory_id, advisory in advisories.items()
+            if advisory["exploited_day"] is not None
+            and advisory["exploited_day"] <= day
+        }
+        exploited_set = set(exploited_context)
+        if not (required_exploited <= exploited_set <= allowed_exploited):
+            raise validation_error(
+                f"plan {key} exploited context conflicts with exploit day ordering"
+            )
         releases_available = releases[:release_count]
         changes_available = changes[:change_count]
         changes_by_dep: dict[str, list[dict]] = {}
@@ -910,6 +928,7 @@ def _validate_plan_policies(
             deployment_values,
             advisories,
             releases_available,
+            exploited_set,
         )
         if plan["upgrades"] != expected:
             raise validation_error(
@@ -1186,7 +1205,12 @@ def _validate_idempotency_record(
     plan_change_count = validate_day(
         record["plan_change_count"], f"{field}.plan_change_count"
     )
-    if path != "/plans" and (plan_event_seq or plan_release_count or plan_change_count):
+    plan_exploited = record["plan_exploited_advisories"]
+    if type(plan_exploited) is not list:
+        raise validation_error(f"{field}.plan_exploited_advisories must be a list")
+    if path != "/plans" and (
+        plan_event_seq or plan_release_count or plan_change_count or plan_exploited
+    ):
         raise validation_error(f"{field} plan context fields must be zero for this path")
 
     exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
@@ -1463,6 +1487,17 @@ def _validate_idempotency_record(
         if status == 201:
             require_object(response_body, ("plan",), field=f"{field}.response_body")
             plan = response_body["plan"]
+            if plan_exploited != sorted(set(plan_exploited)):
+                raise validation_error(
+                    f"{field}.plan_exploited_advisories must be sorted and unique"
+                )
+            for advisory_id in plan_exploited:
+                validate_id(advisory_id, f"{field}.plan_exploited_advisories")
+                advisory = advisories.get(advisory_id)
+                if advisory is None or advisory["exploited_day"] is None:
+                    raise validation_error(
+                        f"{field}.plan_exploited_advisories references an unexploited advisory"
+                    )
             expected_plan = plans.get(str(parsed["day"]))
             if expected_plan is None:
                 raise validation_error(f"{field} plan success record has no matching plan")
@@ -1472,7 +1507,12 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} plan request slots do not match stored plan")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            if plan_event_seq or plan_release_count or plan_change_count:
+            if (
+                plan_event_seq
+                or plan_release_count
+                or plan_change_count
+                or plan_exploited
+            ):
                 raise validation_error(f"{field} plan refusal context fields must be zero")
             code = _validate_error_response(response_body, f"{field}.response_body")
             if code not in ("stale_time", "already_planned"):
@@ -1799,7 +1839,7 @@ def validate_state(state: Any) -> dict:
         used_set,
         highest_day,
     )
-    plan_contexts: dict[str, tuple[int, int, int]] = {}
+    plan_contexts: dict[str, tuple[int, int, int, tuple[str, ...]]] = {}
     for scope in idempotency.values():
         for record in scope.values():
             if record["path"] == "/plans" and record["status"] == 201:
@@ -1808,6 +1848,7 @@ def validate_state(state: Any) -> dict:
                     record["plan_event_seq"],
                     record["plan_release_count"],
                     record["plan_change_count"],
+                    tuple(record["plan_exploited_advisories"]),
                 )
     _validate_plan_policies(
         plans, plan_contexts, deployments, releases, advisories, scans, changes

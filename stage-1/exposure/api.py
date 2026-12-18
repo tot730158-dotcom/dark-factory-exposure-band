@@ -112,6 +112,7 @@ def _store_refusal(
             "plan_event_seq": 0,
             "plan_release_count": 0,
             "plan_change_count": 0,
+            "plan_exploited_advisories": [],
         },
     )
     store.commit(tx)
@@ -184,11 +185,17 @@ def _run_idempotent(
         "plan_event_seq": 0,
         "plan_release_count": 0,
         "plan_change_count": 0,
+        "plan_exploited_advisories": [],
     }
     if path == "/plans" and status == 201:
         record["plan_event_seq"] = _next_event_seq(state) - 1
         record["plan_release_count"] = len(state["releases"])
         record["plan_change_count"] = len(state["changes"])
+        record["plan_exploited_advisories"] = sorted(
+            advisory_id
+            for advisory_id, advisory in state["advisories"].items()
+            if advisory["exploited_day"] is not None
+        )
     tx.set(["idempotency", caller.key, key], record)
     store.commit(tx)
     return status, json_bytes(response)
@@ -642,12 +649,17 @@ def _select_plan_upgrades(store: StateStore, day: int, slots: int) -> list[dict]
             deployment_id: (deployment["criticality"], deployment["windows"])
             for deployment_id, deployment in state["deployments"].items()
         }
+        exploited_ids = {
+            advisory_id
+            for advisory_id, advisory in state["advisories"].items()
+            if advisory["exploited_day"] is not None
+        }
         candidates = build_candidate_index(
             exposures,
             deployment_values,
             state["advisories"],
             state["releases"],
-            exploit_cutoff=state["highest_day"],
+            exploited_ids,
         )
         return PlanCandidateIndex(candidates)
 

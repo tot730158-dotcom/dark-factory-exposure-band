@@ -812,6 +812,85 @@ class PlanPersistenceImportTests(W4Base):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(payload), summary)
 
+    def test_same_day_exploit_after_plan_roundtrip_restart_and_context(self):
+        data_dir = os.path.join(self.tmp.name, "w4-exploit-order")
+        s1 = self.start_server(data_dir=data_dir)
+        self.server = s1
+        self.port = s1.port
+        self.reset(deployments=[
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS},
+        ])
+        for pkg in ["a", "b"]:
+            for ver in ["1.0.0", "2.0.0"]:
+                self.assertEqual(self.release(pkg, ver, 0, f"r-{pkg}-{ver}")[0], 201)
+        self.assertEqual(self.scan("d1", [
+            {"package": "a", "version": "1.0.0"},
+            {"package": "b", "version": "1.0.0"},
+        ], 0, "s1")[0], 200)
+        self.assertEqual(self.advisory(
+            "A", "a", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 90, 10, 0, "aA"
+        )[0], 201)
+        self.assertEqual(self.advisory(
+            "B", "b", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 10, 10, 0, "aB"
+        )[0], 201)
+        st, payload = self.plan(5, 1, "plan-before-exploit")
+        self.assertEqual(st, 201, payload)
+        self.assertEqual(json.loads(payload)["plan"]["upgrades"], [
+            {"deployment_id": "d1", "package": "a", "version": "2.0.0"}
+        ])
+        # Exploit B later on the same day as the plan.
+        self.assertEqual(self.exploit("B", 5, "eB")[0], 200)
+        doc = self.export()
+        self.assertEqual(
+            doc["state"]["idempotency"]["ops"]["plan-before-exploit"]["plan_exploited_advisories"],
+            [],
+        )
+        # Valid state must import and survive SIGKILL restart.
+        fresh = self.start_server()
+        st, payload = api_call(fresh.port, "POST", "/_test/import", body=doc)
+        self.assertEqual(st, 204, payload)
+        self.assertEqual(self.export(fresh), doc)
+        s1.kill(9)
+        s2 = self.start_server(data_dir=data_dir)
+        self.assertEqual(self.export(s2), doc)
+        # Plan created after the same-day exploit sees 10x weight and picks b.
+        self.server = s2
+        self.port = s2.port
+        st, payload = self.plan(6, 1, "plan-after-exploit")
+        self.assertEqual(st, 201, payload)
+        self.assertEqual(json.loads(payload)["plan"]["upgrades"], [
+            {"deployment_id": "d1", "package": "b", "version": "2.0.0"}
+        ])
+        doc2 = self.export(s2)
+        self.assertEqual(
+            doc2["state"]["idempotency"]["ops"]["plan-after-exploit"]["plan_exploited_advisories"],
+            ["B"],
+        )
+        fresh2 = self.start_server()
+        st, payload = api_call(fresh2.port, "POST", "/_test/import", body=doc2)
+        self.assertEqual(st, 204, payload)
+        self.assertEqual(self.export(fresh2), doc2)
+        # Forging the exploit context is rejected.
+        forged_state = copy.deepcopy(doc2["state"])
+        forged_state["idempotency"]["ops"]["plan-after-exploit"][
+            "plan_exploited_advisories"
+        ] = []
+        st, payload = api_call(
+            fresh2.port, "POST", "/_test/import",
+            body=recompute_checksum(forged_state),
+        )
+        self.assert_422(st, payload)
+        # Same-day exploit listed in an earlier plan's context changes its policy result.
+        forged_state2 = copy.deepcopy(doc2["state"])
+        forged_state2["idempotency"]["ops"]["plan-before-exploit"][
+            "plan_exploited_advisories"
+        ] = ["B"]
+        st, payload = api_call(
+            fresh2.port, "POST", "/_test/import",
+            body=recompute_checksum(forged_state2),
+        )
+        self.assert_422(st, payload)
+
     def test_forged_plan_rule4_partial_empty_and_reversed_order(self):
         self.reset(deployments=[
             {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS},
