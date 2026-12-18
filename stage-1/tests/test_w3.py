@@ -1194,6 +1194,12 @@ class PersistenceAndImportTests(W3Base):
         forge(lambda s: s["scans"][0].__setitem__("source", "plan"))
         forge(lambda s: s["scans"].insert(0, {
             "deployment_id": "d2", "day": 9, "packages": [], "source": "direct"}))
+        forge(lambda s: [
+            item.__setitem__("event_seq", item["event_seq"] + 10)
+            for item in s["scans"] + list(s["advisories"].values())
+        ])
+        forge(lambda s: s["advisories"]["A2"].__setitem__(
+            "event_seq", s["advisories"]["A1"]["event_seq"]))
         # Changes invariants.
         forge(lambda s: s["changes"].append({
             "deployment_id": "d1", "day": 6, "criticality": 1, "windows": [0],

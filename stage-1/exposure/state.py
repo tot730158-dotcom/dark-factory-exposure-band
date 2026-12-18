@@ -645,12 +645,14 @@ def _validate_event_timeline(
     for scan in scans:
         events.append((scan["event_seq"], scan["day"], "scan"))
     events.sort(key=lambda item: item[0])
-    seen = set()
+    expected_seq = 1
     last_day = -1
     for event_seq, day, kind in events:
-        if event_seq in seen:
-            raise validation_error("scan/advisory event_seq values must be unique")
-        seen.add(event_seq)
+        if event_seq != expected_seq:
+            if event_seq < expected_seq:
+                raise validation_error("scan/advisory event_seq values must be unique")
+            raise validation_error("scan/advisory event_seq values must be contiguous from 1")
+        expected_seq += 1
         if day < last_day:
             raise validation_error("scan/advisory event days must be nondecreasing by event_seq")
         last_day = day
