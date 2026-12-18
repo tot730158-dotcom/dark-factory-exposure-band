@@ -1222,6 +1222,8 @@ class PersistenceAndImportTests(W3Base):
         # Idempotency scan/change invariants.
         forge(lambda s: s["idempotency"]["scanner"]["s1"]["response_body"]["deployment"].__setitem__(
             "packages", []))
+        forge(lambda s: s["idempotency"]["scanner"]["s1"]["response_body"]["deployment"].__setitem__(
+            "criticality", 4))
         forge(lambda s: s["idempotency"]["scanner"].pop("s1"))
         forge(lambda s: s["idempotency"]["scanner"].__setitem__(
             "s1-copy", copy.deepcopy(s["idempotency"]["scanner"]["s1"])))

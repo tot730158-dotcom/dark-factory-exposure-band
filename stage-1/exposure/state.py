@@ -767,19 +767,25 @@ def _validate_scan_response_history(
 ) -> None:
     dep_changes = [c for c in changes if c["deployment_id"] == deployment_id]
     response_values = (view["criticality"], tuple(view["windows"]))
-    if not dep_changes:
+    if dep_changes:
+        initial = (
+            dep_changes[0]["previous_criticality"],
+            tuple(dep_changes[0]["previous_windows"]),
+        )
+    else:
         current = deployments[deployment_id]
-        if response_values != (current["criticality"], tuple(current["windows"])):
-            raise validation_error("scan response deployment values do not match deployment history")
-        return
+        initial = (current["criticality"], tuple(current["windows"]))
     earlier = [c for c in dep_changes if c["day"] < day]
     same_day = [c for c in dep_changes if c["day"] == day]
     if earlier:
-        allowed = {(earlier[-1]["criticality"], tuple(earlier[-1]["windows"]))}
-        for change in same_day:
-            allowed.add((change["criticality"], tuple(change["windows"])))
-        if response_values not in allowed:
-            raise validation_error("scan response deployment values do not match change history")
+        baseline = (earlier[-1]["criticality"], tuple(earlier[-1]["windows"]))
+    else:
+        baseline = initial
+    allowed = {baseline}
+    for change in same_day:
+        allowed.add((change["criticality"], tuple(change["windows"])))
+    if response_values not in allowed:
+        raise validation_error("scan response deployment values do not match change history")
 
 
 def _validate_change_response_history(
