@@ -352,6 +352,20 @@ class AmendmentOverTimeTests(Base):
                 self.assertEqual(target.export_bytes(), raw_b)
 
 
+    def test_same_day_nullable_bound_amendments_roundtrip(self):
+        self.advisory(
+            day=2,
+            ranges=[{"introduced": None, "fixed": "2.0.0"}],
+        )
+        self.amend(
+            day=3, ranges=[{"introduced": None, "fixed": "2.0.0"}]
+        )
+        self.amend(
+            day=3, ranges=[{"introduced": "1.0.0", "fixed": "2.0.0"}]
+        )
+        self.assert_roundtrip()
+
+
 class LateScanTests(Base):
     def test_14_day_boundary_stale_rejection_and_replay(self):
         self.client.post(

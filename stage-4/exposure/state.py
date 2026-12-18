@@ -2670,7 +2670,12 @@ def _record_is_success(path: str, status: int) -> bool:
 
 
 def _ranges_signature(ranges: list[dict]) -> tuple:
-    return tuple((rng["introduced"], rng["fixed"]) for rng in ranges)
+    def marker(value):
+        return (0, "") if value is None else (1, value)
+
+    return tuple(
+        (marker(rng["introduced"]), marker(rng["fixed"])) for rng in ranges
+    )
 
 
 def _response_matches_advisory_version(
