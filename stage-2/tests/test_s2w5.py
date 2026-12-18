@@ -768,6 +768,9 @@ class Stage1TakeoverTests(unittest.TestCase):
                 with_state(lambda s: s["idempotency"]["feed"]["r1"].__setitem__("path", "/yanks"), "legacy unsupported path")
                 with_state(lambda s: s["idempotency"]["feed"]["r1"].__setitem__("status", 200), "legacy bad status")
                 with_state(lambda s: s["idempotency"]["feed"]["rdup"].__setitem__("response_body", {"error": {"code": "stale_time", "message": "x"}}), "legacy refusal code tampered")
+                with_state(lambda s: s["idempotency"]["feed"]["rdup"]["response_body"]["error"].__setitem__("message", "forged message"), "legacy refusal message tampered")
+                with_state(lambda s: s["idempotency"]["scanner"]["s-unrel"]["response_body"]["error"].__setitem__("message", "forged message"), "legacy unknown_release message tampered")
+                with_state(lambda s: s["idempotency"]["ops"]["pl-stale"]["response_body"]["error"].__setitem__("message", "forged message"), "legacy stale message tampered")
 
                 for index, (label, bad) in enumerate(bad_docs):
                     status, out = api_call(
@@ -779,6 +782,122 @@ class Stage1TakeoverTests(unittest.TestCase):
                     )
                     status, current = api_call(target.port, "GET", "/_test/export")
                     self.assertEqual(current, baseline, label)
+            finally:
+                target.stop()
+
+    def test_stage1_request_highest_day_context_tamper_rejected(self):
+        with tempfile.TemporaryDirectory() as s1_dir:
+            s1 = Server(s1_dir, cwd=STAGE1).start()
+            try:
+                status, payload = api_call(s1.port, "POST", "/_test/reset", body=reset_body())
+                self.assertEqual(status, 204, payload)
+                rec = Stage1Recorder(s1.port)
+                rec.post("/releases", "feed", "r1", {"package": "p", "version": "1.0.0", "day": 0}, 201)
+                rec.post("/releases", "feed", "r2", {"package": "p", "version": "2.0.0", "day": 1}, 201)
+                doc = json.loads(api_call(s1.port, "GET", "/_test/export")[1])
+            finally:
+                s1.stop()
+        self.assertEqual(
+            doc["state"]["idempotency"]["feed"]["r2"]["request_highest_day"], 0
+        )
+        with tempfile.TemporaryDirectory() as s2_dir:
+            target = Server(s2_dir).start()
+            try:
+                status, payload = api_call(target.port, "POST", "/_test/reset", body=reset_body())
+                self.assertEqual(status, 204, payload)
+                status, baseline = api_call(target.port, "GET", "/_test/export")
+                forged = copy.deepcopy(doc)
+                forged["state"]["idempotency"]["feed"]["r2"][
+                    "request_highest_day"
+                ] = 1
+                forged["checksum"] = stage1_checksum(forged)
+                status, out = api_call(target.port, "POST", "/_test/import", body=forged)
+                assert_error(self, status, out, 422, "validation_failed")
+                status, current = api_call(target.port, "GET", "/_test/export")
+                self.assertEqual(current, baseline)
+                # Genuine doc still imports.
+                status, payload = api_call(target.port, "POST", "/_test/import", body=doc)
+                self.assertEqual(status, 204, payload)
+            finally:
+                target.stop()
+
+    def test_native_stage2_marker_count_and_empty_sidecar_forgeries_rejected(self):
+        with tempfile.TemporaryDirectory() as s2_dir:
+            target = Server(s2_dir).start()
+            try:
+                status, payload = api_call(
+                    target.port,
+                    "POST",
+                    "/_test/reset",
+                    body=reset_body(
+                        deployments=[
+                            {
+                                "deployment_id": "d1",
+                                "team_id": "t1",
+                                "criticality": 3,
+                                "windows": [0, 1, 2, 3, 4, 5, 6],
+                            }
+                        ],
+                        teams=[{"team_id": "t1", "token": "tt1"}],
+                    ),
+                )
+                self.assertEqual(status, 204, payload)
+                for path, token, key, body, expected in [
+                    ("/releases", "feed", "r1", {"package": "p", "version": "1.0.0", "day": 0}, 201),
+                    ("/releases", "feed", "r2", {"package": "p", "version": "2.0.0", "day": 2}, 201),
+                    ("/yanks", "feed", "y1", {"package": "p", "version": "2.0.0", "day": 2}, 200),
+                    ("/tokens", "ops", "tok", {"role": "scanner", "token": "scan2", "day": 2}, 200),
+                    ("/releases", "feed", "stale-rel", {"package": "p", "version": "3.0.0", "day": 1}, 409),
+                ]:
+                    status, payload = api_call(
+                        target.port, "POST", path, token=token, key=key, body=body
+                    )
+                    self.assertEqual(status, expected, payload)
+                status, raw_baseline = api_call(target.port, "GET", "/_test/export")
+                self.assertEqual(status, 200)
+                baseline = json.loads(raw_baseline)
+                self.assertNotIn("legacy_stage1_keys", baseline["state"])
+                self.assertEqual(
+                    baseline["state"]["idempotency"]["ops"]["tok"]["request_yank_count"], 1
+                )
+                self.assertEqual(
+                    baseline["state"]["idempotency"]["feed"]["stale-rel"]["request_yank_count"], 1
+                )
+
+                def try_forge(mutator, label):
+                    state_obj = copy.deepcopy(baseline["state"])
+                    mutator(state_obj)
+                    forged = {
+                        "format": FORMAT,
+                        "version": VERSION,
+                        "schema": SCHEMA,
+                        "state": state_obj,
+                        "checksum": stage2_checksum(state_obj),
+                    }
+                    status, out = api_call(
+                        target.port, "POST", "/_test/import", body=forged
+                    )
+                    self.assertEqual(status, 422, (label, out))
+                    status, current = api_call(target.port, "GET", "/_test/export")
+                    self.assertEqual(current, raw_baseline, label)
+
+                def mark_token_legacy(st):
+                    st["idempotency"]["ops"]["tok"]["legacy_stage1"] = True
+                    st["legacy_stage1_keys"] = [["ops", "tok"]]
+
+                def mark_stale_legacy(st):
+                    st["idempotency"]["feed"]["stale-rel"]["legacy_stage1"] = True
+                    st["legacy_stage1_keys"] = [["feed", "stale-rel"]]
+
+                def add_empty_sidecar(st):
+                    st["legacy_stage1_keys"] = []
+
+                for mutator, label in [
+                    (mark_token_legacy, "legacy token with nonzero yank count"),
+                    (mark_stale_legacy, "legacy stale refusal with nonzero yank count"),
+                    (add_empty_sidecar, "empty legacy sidecar on native doc"),
+                ]:
+                    try_forge(mutator, label)
             finally:
                 target.stop()
 

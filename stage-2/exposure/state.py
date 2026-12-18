@@ -1312,7 +1312,30 @@ def _validate_token_changes(
     return changes, used_list, used_sim
 
 
-def _validate_error_response(response_body: Any, field: str) -> str:
+_ERROR_MESSAGES = {
+    "stale_time": "day is lower than the highest accepted day",
+    "already_released": "package version is already released",
+    "already_exists": "advisory already exists",
+    "already_exploited": "advisory is already flagged as exploited",
+    "token_taken": "token has already been held by a caller",
+    "already_planned": "a plan already exists for this day",
+    "already_yanked": "release is already yanked",
+}
+
+
+def _expected_error_message(path: str, code: str) -> str | None:
+    if code == "not_found":
+        if path == "/tokens":
+            return "team not found"
+        return "deployment not found"
+    if code == "unknown_release":
+        if path == "/yanks":
+            return "yank lists a version that has not been released"
+        return "scan lists a package version that has not been released"
+    return _ERROR_MESSAGES.get(code)
+
+
+def _validate_error_response(response_body: Any, field: str, path: str) -> str:
     require_object(response_body, ("error",), field=field)
     err = response_body["error"]
     require_object(err, ("code", "message"), field=f"{field}.error")
@@ -1322,6 +1345,9 @@ def _validate_error_response(response_body: Any, field: str) -> str:
         raise validation_error(f"{field}.error.code must be a non-empty string")
     if type(message) is not str:
         raise validation_error(f"{field}.error.message must be a string")
+    expected_message = _expected_error_message(path, code)
+    if expected_message is not None and message != expected_message:
+        raise validation_error(f"{field}.error.message does not match the refusal code")
     return code
 
 
@@ -1618,7 +1644,7 @@ def _validate_legacy_idempotency_record(
                     )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         elif status == 404:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "not_found":
                 raise validation_error(f"{field} 404 response code must be not_found")
             if parsed["kind"] != "team" or parsed["team_id"] in teams:
@@ -1627,7 +1653,7 @@ def _validate_legacy_idempotency_record(
                 )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "token_taken"):
                 raise validation_error(f"{field} 409 response code is invalid for /tokens")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -1678,7 +1704,7 @@ def _validate_legacy_idempotency_record(
                 )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_released"):
                 raise validation_error(f"{field} 409 response code is invalid for /releases")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -1741,7 +1767,7 @@ def _validate_legacy_idempotency_record(
                 )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_exists"):
                 raise validation_error(f"{field} 409 response code is invalid for /advisories")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -1785,7 +1811,7 @@ def _validate_legacy_idempotency_record(
                 )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_exploited"):
                 raise validation_error(f"{field} 409 response code is invalid for exploited")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -1854,7 +1880,7 @@ def _validate_legacy_idempotency_record(
                     f"{field}.unreleased_pairs must be empty for successful scans"
                 )
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "unknown_release"):
                 raise validation_error(f"{field} 409 response code is invalid for scans")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -1950,7 +1976,7 @@ def _validate_legacy_idempotency_record(
                     f"{field}.unreleased_pairs must be empty for changes"
                 )
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "stale_time":
                 raise validation_error(f"{field} 409 response code is invalid for changes")
             if not (parsed["day"] < highest_day):
@@ -2017,7 +2043,7 @@ def _validate_legacy_idempotency_record(
                 raise validation_error(
                     f"{field} plan refusal context fields must be zero"
                 )
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_planned"):
                 raise validation_error(f"{field} 409 response code is invalid for /plans")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2054,6 +2080,7 @@ def _validate_idempotency_record(
     yank_day_cache: dict,
     freezes: list[dict],
     freeze_day_cache: dict,
+    success_day_counts: dict[int, int],
 ) -> None:
     field = f"state.idempotency[{caller_key!r}][{scope_key!r}]"
     require_object(
@@ -2118,6 +2145,34 @@ def _validate_idempotency_record(
         raise validation_error(
             f"{field}.request_freeze_count conflicts with freeze day ordering"
         )
+    exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
+    scan_match = _SCAN_PATH_RE.fullmatch(path)
+    change_match = _CHANGE_PATH_RE.fullmatch(path)
+    is_success = (
+        (path == "/tokens" and status == 200)
+        or (path == "/releases" and status == 201)
+        or (path == "/advisories" and status == 201)
+        or (exploited_match is not None and status == 200)
+        or (scan_match is not None and status == 200)
+        or (change_match is not None and status == 200)
+        or (path == "/plans" and status == 201)
+        or (path == "/yanks" and status == 200)
+        or (path == "/freezes" and status == 201)
+    )
+    effective_success_count = success_day_counts.get(request_highest_day, 0)
+    raw_request_day = (
+        request_body.get("day") if type(request_body) is dict else None
+    )
+    if (
+        is_success
+        and is_int(raw_request_day)
+        and raw_request_day == request_highest_day
+    ):
+        effective_success_count -= 1
+    if request_highest_day != 0 and effective_success_count <= 0:
+        raise validation_error(
+            f"{field}.request_highest_day conflicts with accepted history"
+        )
     if path != "/plans" and (
         plan_event_seq or plan_release_count or plan_change_count or plan_exploited
     ):
@@ -2126,6 +2181,10 @@ def _validate_idempotency_record(
     if "legacy_stage1" in record:
         if record["legacy_stage1"] is not True:
             raise validation_error(f"{field}.legacy_stage1 must be true when present")
+        if request_yank_count or request_freeze_count:
+            raise validation_error(
+                f"{field} legacy record must have zero yank and freeze context"
+            )
         _validate_legacy_idempotency_record(
             field,
             caller_key,
@@ -2151,10 +2210,6 @@ def _validate_idempotency_record(
             highest_day,
         )
         return
-
-    exploited_match = _ADVISORY_EXPLOITED_PATH_RE.fullmatch(path)
-    scan_match = _SCAN_PATH_RE.fullmatch(path)
-    change_match = _CHANGE_PATH_RE.fullmatch(path)
 
     if path == "/freezes":
         if caller_key not in ("ops",) and not caller_key.startswith("team:"):
@@ -2214,7 +2269,7 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} freeze response does not match stored freeze")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         elif status == 404:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "not_found":
                 raise validation_error(f"{field} 404 response code must be not_found")
             dep = parsed["deployment_id"]
@@ -2231,7 +2286,7 @@ def _validate_idempotency_record(
                     )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "stale_time":
                 raise validation_error(f"{field} 409 response code is invalid for /freezes")
             if not (parsed["day"] < highest_day):
@@ -2291,7 +2346,7 @@ def _validate_idempotency_record(
                 )
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "unknown_release", "already_yanked"):
                 raise validation_error(f"{field} 409 response code is invalid for /yanks")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2390,14 +2445,14 @@ def _validate_idempotency_record(
                     raise validation_error(f"{field} token response does not match request")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         elif status == 404:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "not_found":
                 raise validation_error(f"{field} 404 response code must be not_found")
             if parsed["kind"] != "team" or parsed["team_id"] in teams:
                 raise validation_error(f"{field} 404 /tokens record is inconsistent with teams")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "token_taken"):
                 raise validation_error(f"{field} 409 response code is invalid for /tokens")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2443,7 +2498,7 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} release success record has no matching release")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_released"):
                 raise validation_error(f"{field} 409 response code is invalid for /releases")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2493,7 +2548,7 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} advisory success record disagrees with advisory state")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_exists"):
                 raise validation_error(f"{field} 409 response code is invalid for /advisories")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2523,7 +2578,7 @@ def _validate_idempotency_record(
                 raise validation_error(f"{field} exploited response does not match advisory state")
             _check_record_request_day(parsed["day"], request_highest_day, False, field)
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_exploited"):
                 raise validation_error(f"{field} 409 response code is invalid for exploited")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2569,7 +2624,7 @@ def _validate_idempotency_record(
             if unreleased_pairs:
                 raise validation_error(f"{field}.unreleased_pairs must be empty for successful scans")
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "unknown_release"):
                 raise validation_error(f"{field} 409 response code is invalid for scans")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2640,7 +2695,7 @@ def _validate_idempotency_record(
             if unreleased_pairs:
                 raise validation_error(f"{field}.unreleased_pairs must be empty for changes")
         else:
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code != "stale_time":
                 raise validation_error(f"{field} 409 response code is invalid for changes")
             if not (parsed["day"] < highest_day):
@@ -2700,7 +2755,7 @@ def _validate_idempotency_record(
                 or plan_exploited
             ):
                 raise validation_error(f"{field} plan refusal context fields must be zero")
-            code = _validate_error_response(response_body, f"{field}.response_body")
+            code = _validate_error_response(response_body, f"{field}.response_body", path)
             if code not in ("stale_time", "already_planned"):
                 raise validation_error(f"{field} 409 response code is invalid for /plans")
             if code == "stale_time" and not (parsed["day"] < highest_day):
@@ -2730,6 +2785,7 @@ def _validate_idempotency(
     highest_day: int,
     yanks: list[dict],
     freezes: list[dict],
+    success_day_counts: dict[int, int],
 ) -> dict:
     if type(raw) is not dict:
         raise validation_error("state.idempotency must be an object")
@@ -2781,6 +2837,7 @@ def _validate_idempotency(
                 yank_day_cache,
                 freezes,
                 freeze_day_cache,
+                success_day_counts,
             )
             new_scope[key] = record
             path = record["path"]
@@ -3116,6 +3173,29 @@ def validate_state(state: Any) -> dict:
     if highest_day != max_recorded_day:
         raise validation_error("state.highest_day does not match the highest recorded day")
 
+    success_day_counts: dict[int, int] = {}
+
+    def add_success_day(record_day: int) -> None:
+        success_day_counts[record_day] = success_day_counts.get(record_day, 0) + 1
+
+    for release in releases:
+        add_success_day(release["day"])
+    for advisory in advisories.values():
+        add_success_day(advisory["published_day"])
+        if advisory["exploited_day"] is not None:
+            add_success_day(advisory["exploited_day"])
+    for scan in scans:
+        add_success_day(scan["day"])
+    for change in changes:
+        add_success_day(change["day"])
+    for change in token_changes:
+        add_success_day(change["day"])
+    for plan in plans.values():
+        add_success_day(plan["day"])
+    for yank in yanks:
+        add_success_day(yank["day"])
+    for freeze in freezes:
+        add_success_day(freeze["day"])
     idempotency = _validate_idempotency(
         state["idempotency"],
         teams,
@@ -3131,6 +3211,7 @@ def validate_state(state: Any) -> dict:
         highest_day,
         yanks,
         freezes,
+        success_day_counts,
     )
     legacy_actual = sorted(
         [caller_key, key]
@@ -3159,6 +3240,10 @@ def validate_state(state: Any) -> dict:
             raise validation_error("state.legacy_stage1_keys contains duplicates")
         if listed_legacy != sorted(listed_legacy):
             raise validation_error("state.legacy_stage1_keys must be sorted")
+        if not listed_legacy:
+            raise validation_error(
+                "state.legacy_stage1_keys must not be empty when present"
+            )
         if listed_legacy != legacy_actual:
             raise validation_error(
                 "state.legacy_stage1_keys does not match legacy idempotency records"
