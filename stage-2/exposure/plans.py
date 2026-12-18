@@ -1,4 +1,4 @@
-"""Deterministic plan selection per the Stage 1 starting policy (ecosystem-aware)."""
+"""Deterministic plan selection per the Stage 2 starting policy."""
 
 from __future__ import annotations
 
@@ -35,7 +35,9 @@ class PlanCandidateIndex:
         for base_weight in buckets:
             levels.add(base_weight)
             levels.add(base_weight * 5)
-        selected: set[tuple[str, str, str]] = set()
+        selected_pairs: set[tuple[str, str, str]] = set()
+        slot_keys: set[tuple[str, str, object]] = set()
+        slot_count = 0
         upgrades: list[dict] = []
         for weight in sorted(levels, reverse=True):
             sources = []
@@ -72,23 +74,45 @@ class PlanCandidateIndex:
                 if best_candidate is None:
                     break
                 pointers[best_index] += 1
-                deployment_id, advisory_id, ecosystem, package, closing_version = (
-                    best_candidate[:5]
-                )
+                (
+                    deployment_id,
+                    advisory_id,
+                    ecosystem,
+                    package,
+                    closing_versions,
+                ) = best_candidate[:5]
                 pair = (deployment_id, ecosystem, package)
-                if pair in selected:
+                if pair in selected_pairs or not closing_versions:
                     continue
-                selected.add(pair)
+                chosen_text = None
+                chosen_key = None
+                if slot_count < slots:
+                    chosen_parsed, chosen_text = closing_versions[0]
+                    if ecosystem != "plain":
+                        chosen_key = (ecosystem, package, chosen_parsed)
+                elif ecosystem != "plain":
+                    for released_parsed, released_text in closing_versions:
+                        key = (ecosystem, package, released_parsed)
+                        if key in slot_keys:
+                            chosen_text = released_text
+                            chosen_key = key
+                            break
+                if chosen_text is None:
+                    continue
+                selected_pairs.add(pair)
+                if ecosystem == "plain":
+                    slot_count += 1
+                elif chosen_key not in slot_keys:
+                    slot_keys.add(chosen_key)
+                    slot_count += 1
                 upgrades.append(
                     {
                         "deployment_id": deployment_id,
                         "ecosystem": ecosystem,
                         "package": package,
-                        "version": closing_version,
+                        "version": chosen_text,
                     }
                 )
-                if len(upgrades) >= slots:
-                    return upgrades
         return upgrades
 
 
@@ -135,7 +159,7 @@ def build_candidate_index(
             parsed_ranges.append((intro, fixed))
         advisory_ranges[advisory_id] = parsed_ranges
 
-    closing_cache: dict[tuple[str, str], str | None] = {}
+    closing_cache: dict[tuple[str, str], tuple] = {}
     candidates: list[tuple] = []
     for exposure in exposures:
         deployment_id = exposure["deployment_id"]
@@ -149,12 +173,11 @@ def build_candidate_index(
         package = advisory["package"]
         running_version = exposure["version"]
         cache_key = (advisory_id, running_version)
-        if cache_key in closing_cache:
-            closing_version = closing_cache[cache_key]
-        else:
+        closing_versions = closing_cache.get(cache_key)
+        if closing_versions is None:
             ranges = advisory_ranges[advisory_id]
             running_parsed = parse_version(ecosystem, running_version)
-            closing_version = None
+            closing_list = []
             for released_parsed, released_text in release_versions.get(
                 (ecosystem, package), []
             ):
@@ -168,10 +191,10 @@ def build_candidate_index(
                         inside = True
                         break
                 if not inside:
-                    closing_version = released_text
-                    break
-            closing_cache[cache_key] = closing_version
-        if closing_version is None:
+                    closing_list.append((released_parsed, released_text))
+            closing_versions = tuple(closing_list)
+            closing_cache[cache_key] = closing_versions
+        if not closing_versions:
             continue
         base_weight = criticality * advisory["severity"]
         if advisory_id in exploited_ids:
@@ -185,7 +208,7 @@ def build_candidate_index(
                 advisory_id,
                 ecosystem,
                 package,
-                closing_version,
+                closing_versions,
                 base_weight,
                 exposure["fix_by"],
                 window_mask,

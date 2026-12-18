@@ -845,10 +845,10 @@ def _validate_plans(
         raw_upgrades = item["upgrades"]
         if type(raw_upgrades) is not list:
             raise validation_error(f"{field}.upgrades must be a list")
-        if len(raw_upgrades) > slots:
-            raise validation_error(f"{field}.upgrades has more entries than slots")
         upgrades = []
         seen_pairs = set()
+        slot_keys = set()
+        slot_count = 0
         for index, upgrade in enumerate(raw_upgrades):
             sub = f"{field}.upgrades[{index}]"
             require_object(upgrade, _PLAN_UPGRADE_KEYS, field=sub)
@@ -861,6 +861,10 @@ def _validate_plans(
             release = _find_release(release_catalog, ecosystem, package, version)
             if release is None:
                 raise validation_error(f"{sub} references an unreleased package version")
+            if release["version"] != version:
+                raise validation_error(
+                    f"{sub} version must be the exact released version text"
+                )
             if release["day"] > day:
                 raise validation_error(f"{sub} uses a version released after the plan day")
             pair = (deployment_id, ecosystem, package)
@@ -892,6 +896,15 @@ def _validate_plans(
                     "version": version,
                 }
             )
+            if ecosystem == "plain":
+                slot_count += 1
+            else:
+                slot_key = (ecosystem, package, target)
+                if slot_key not in slot_keys:
+                    slot_keys.add(slot_key)
+                    slot_count += 1
+            if slot_count > slots:
+                raise validation_error(f"{field}.upgrades take more than slots slots")
         plans[key] = {"day": day, "slots": slots, "upgrades": upgrades}
     return plans
 
